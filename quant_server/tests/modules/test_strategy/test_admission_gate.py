@@ -46,6 +46,14 @@ def _valid_record(strategy_id: str = STRATEGY_ID) -> dict:
             "B4": {"verdict": "pass", "evidence": "大赢家占比 7.1% > 5%"},
             "B5": {"verdict": "na", "reason": "避险型上限 30%，本条按 ③ 层专项复核"},
         },
+        "review": {
+            "agent": "strategy-reviewer",
+            "reviewed_at": "2026-11-26",
+            "verdict": "conditional",
+            "findings": 8,
+            "blocking": 0,
+            "disposition": "阻断 0 / 主要 3 / 次要 6 全部修复后复验全绿",
+        },
     }
 
 
@@ -184,7 +192,168 @@ def test_template_is_intentionally_invalid(tmp_path):
     assert result.ok is False
     joined = "".join(result.errors)
     assert all(gate in joined for gate in ag.ADMISSION_GATES)
+    assert "review.verdict" in joined  # 复审结论仍是 pending
     assert len(result.errors) >= 5
+
+
+# ---------------- 独立复审记录进闸门（T2-4） ----------------
+
+def test_missing_review_is_rejected(tmp_path):
+    record = _valid_record()
+    record.pop("review")
+    _write(tmp_path, record)
+    result = ag.check_admission(STRATEGY_ID, directory=tmp_path)
+    assert result.ok is False
+    assert "缺少对象字段 'review'（独立复审记录，T2-4）" in result.errors
+
+
+def test_empty_review_object_is_rejected(tmp_path):
+    """``review={}`` 曾被真值判定整体跳过（评审 B1：必填形同虚设）。"""
+    record = _valid_record()
+    record["review"] = {}
+    _write(tmp_path, record)
+    result = ag.check_admission(STRATEGY_ID, directory=tmp_path)
+    assert result.ok is False
+    joined = "".join(result.errors)
+    assert "review.agent" in joined
+    assert "review.reviewed_at" in joined
+    assert "review.verdict" in joined
+
+
+def test_empty_gates_and_accuracy_are_rejected(tmp_path):
+    """同类 truthiness 漏洞：空对象不得让 B1–B5 / 〇层口径整体跳过。"""
+    for key in ("gates", "accuracy"):
+        # 空对象
+        record = _valid_record()
+        record[key] = {}
+        _write(tmp_path, record)
+        result = ag.check_admission(STRATEGY_ID, directory=tmp_path)
+        assert result.ok is False, key
+        assert result.errors, key
+        # 非对象（数字/字符串）也必须显式判死，而不是被真值判定静默跳过
+        record[key] = "x"
+        _write(tmp_path, record)
+        result = ag.check_admission(STRATEGY_ID, directory=tmp_path)
+        assert result.ok is False, key
+        assert any(f"缺少对象字段 '{key}'" in e for e in result.errors), key
+
+
+def test_review_fail_verdict_blocks_live(tmp_path):
+    record = _valid_record()
+    record["review"]["verdict"] = "fail"
+    _write(tmp_path, record)
+    result = ag.check_admission(STRATEGY_ID, directory=tmp_path)
+    assert result.ok is False
+    assert any("复审未通过" in e for e in result.errors)
+
+
+def test_review_conditional_requires_disposition(tmp_path):
+    record = _valid_record()
+    record["review"]["disposition"] = "   "
+    _write(tmp_path, record)
+    result = ag.check_admission(STRATEGY_ID, directory=tmp_path)
+    assert result.ok is False
+    assert any("disposition" in e for e in result.errors)
+
+
+@pytest.mark.parametrize("blocking", [1, 2, True])
+def test_review_blocking_items_block_live(tmp_path, blocking):
+    record = _valid_record()
+    record["review"]["blocking"] = blocking
+    _write(tmp_path, record)
+    result = ag.check_admission(STRATEGY_ID, directory=tmp_path)
+    assert result.ok is False
+    assert any("blocking" in e for e in result.errors)
+
+
+@pytest.mark.parametrize("findings", [-1, 1.5, "3"])
+def test_review_findings_must_be_non_negative_int(tmp_path, findings):
+    record = _valid_record()
+    record["review"]["findings"] = findings
+    _write(tmp_path, record)
+    result = ag.check_admission(STRATEGY_ID, directory=tmp_path)
+    assert result.ok is False
+    assert any("findings" in e for e in result.errors)
+
+
+@pytest.mark.parametrize(
+    "reviewed_at", ["2026/11/26", "20261126", "2026-W48-3", "2026-13-01"]
+)
+def test_review_bad_date_is_rejected(tmp_path, reviewed_at):
+    record = _valid_record()
+    record["review"]["reviewed_at"] = reviewed_at
+    _write(tmp_path, record)
+    result = ag.check_admission(STRATEGY_ID, directory=tmp_path)
+    assert result.ok is False
+    assert any("reviewed_at" in e for e in result.errors)
+
+
+def test_review_unknown_verdict_is_rejected(tmp_path):
+    record = _valid_record()
+    record["review"]["verdict"] = "pending"
+    _write(tmp_path, record)
+    result = ag.check_admission(STRATEGY_ID, directory=tmp_path)
+    assert result.ok is False
+    assert any("review.verdict" in e for e in result.errors)
+
+
+def test_review_agent_placeholder_is_rejected(tmp_path):
+    """模板骨架的 agent 原样保留 + verdict 改成 pass，不能过关（评审 M1）。"""
+    for agent in ("TODO 独立复审（strategy-reviewer）", "（TODO）", "待填"):
+        record = _valid_record()
+        record["review"]["agent"] = agent
+        _write(tmp_path, record)
+        result = ag.check_admission(STRATEGY_ID, directory=tmp_path)
+        assert result.ok is False, agent
+        assert any("review.agent" in e for e in result.errors), agent
+
+
+def test_reviewer_placeholder_forms_are_rejected(tmp_path):
+    for reviewer in ("TODO 申报人", "（TODO）", "待填 TODO", "占位", "  ToDo "):
+        record = _valid_record()
+        record["reviewer"] = reviewer
+        _write(tmp_path, record)
+        result = ag.check_admission(STRATEGY_ID, directory=tmp_path)
+        assert result.ok is False, reviewer
+        assert any("reviewer" in e for e in result.errors), reviewer
+
+
+def test_review_report_must_be_file_inside_repo(tmp_path):
+    """report 必须是**仓库内的真实文件**：不存在 / 目录 / 仓外 → 判死（评审 S4）。"""
+    record = _valid_record()
+    record["review"]["report"] = ""
+    _write(tmp_path, record)
+    result = ag.check_admission(STRATEGY_ID, directory=tmp_path)
+    assert result.ok is False
+    assert any("review.report" in e for e in result.errors)
+
+    record = _valid_record()
+    record["review"]["report"] = str(tmp_path / "外部报告.md")
+    (tmp_path / "外部报告.md").write_text("# x\n", encoding="utf-8")
+    _write(tmp_path, record)
+    result = ag.check_admission(STRATEGY_ID, directory=tmp_path)
+    assert result.ok is False
+    assert any("必须位于仓库内" in e for e in result.errors)
+
+    record["review"]["report"] = "docs"
+    _write(tmp_path, record)
+    result = ag.check_admission(STRATEGY_ID, directory=tmp_path)
+    assert result.ok is False
+    assert any("不是文件" in e for e in result.errors)
+
+
+def test_review_report_anchor_is_repo_root_not_cwd(tmp_path):
+    """相对路径锚在仓库根：``AGENTS.md`` 命中，``config.yaml``（只在 quant_server 下）不命中。"""
+    record = _valid_record()
+    record["review"]["report"] = "AGENTS.md"
+    _write(tmp_path, record)
+    assert ag.check_admission(STRATEGY_ID, directory=tmp_path).ok is True
+
+    record["review"]["report"] = "config.yaml"
+    _write(tmp_path, record)
+    result = ag.check_admission(STRATEGY_ID, directory=tmp_path)
+    assert result.ok is False
+    assert any("report" in e for e in result.errors)
 
 
 # ---------------- admission_outcome：启动路径唯一判定点 ----------------
