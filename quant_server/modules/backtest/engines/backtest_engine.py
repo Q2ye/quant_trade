@@ -66,7 +66,7 @@ v1.0: 初始版本 — 同步 DataFrame 驱动回测、手动策略注册
 """
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date as _date, datetime, timedelta
 from typing import Dict, List, Any, Type
 
 import asyncio
@@ -96,6 +96,12 @@ logger = logging.getLogger(__name__)
 
 # A 股无风险利率（review 披露口径）：1 年期国债 ~2%，与账户层 account_performance_repo/pnl_calculator 一致
 RISK_FREE_RATE = 0.02
+
+# 组合回测 regime 判定的基准预热窗口（自然日）。
+# compute_regime 要求「判定日及其之前」共 ≥250 个交易日（即需 249 个历史交易日），
+# 否则直接返回 RANGE（shared/market_regime.py）；实测 365 自然日只覆盖 241~244 个交易日
+# （春节等长假），400 自然日起 265+，故取 500 留余量。
+REGIME_WARMUP_CALENDAR_DAYS = 500
 
 
 # =============================================================================
@@ -967,7 +973,9 @@ class BacktestEngine(EngineBase):
 		# v6.14: 加载 CSI500 历史，供 allocator 动态判定 regime（force_regime 为空时）
 		csi500_closes: Dict = {}
 		try:
-			csi_df = await self._load_benchmark_data("000905.SH", start_date, end_date)
+			# 8-3: 基准必须向前预热，否则判定日前不足 250 个交易日 → regime 恒为 RANGE
+			warm_start = self._regime_warmup_start(start_date)
+			csi_df = await self._load_benchmark_data("000905.SH", warm_start, end_date)
 			if not csi_df.empty:
 				csi500_closes = {
 					r["trade_date"]: float(r["close"])
@@ -1333,6 +1341,18 @@ class BacktestEngine(EngineBase):
 				logger.info(f"月度收益: {len(monthly)}/{len(months)} 个完整月份")
 
 		return result
+
+	@staticmethod
+	def _regime_warmup_start(start_date) -> str:
+		"""把基准加载起点前移到 regime 所需 250 个交易日（含判定日）之前。
+
+		入参支持 `YYYY-MM-DD` 字符串、`date`、`datetime`；返回同格式的 `YYYY-MM-DD` 字符串。
+		纯函数，无 I/O——组合回测每次只多取约 330 个交易日的 CSI500 行。
+		"""
+		sd = _date.fromisoformat(start_date) if isinstance(start_date, str) else start_date
+		if isinstance(sd, datetime):
+			sd = sd.date()
+		return (sd - timedelta(days=REGIME_WARMUP_CALENDAR_DAYS)).isoformat()
 
 	async def _load_benchmark_data(
 		self, ts_code: str, start_date: str, end_date: str
