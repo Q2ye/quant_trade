@@ -75,6 +75,24 @@ def _result_error_code(result):
 	return getattr(result, "error_code", None)
 
 
+def _admission_error_detail(result):
+	"""把准入拒绝的缺项整理成 409 的 detail（T2-2.1：让前端能显示"缺哪条"）。"""
+	data = result.get("data") if isinstance(result, dict) else None
+	data = data if isinstance(data, dict) else {}
+	errors = data.get("admission_errors") or (
+		result.get("admission_errors") if isinstance(result, dict) else None
+	) or []
+	return {
+		"message": data.get("error")
+		or (result.get("error") if isinstance(result, dict) else None)
+		or "策略未通过实盘准入",
+		"error_code": "ADMISSION_NOT_READY",
+		"admission_errors": list(errors),
+		"admission_record": data.get("admission_record")
+		or (result.get("admission_record") if isinstance(result, dict) else None),
+	}
+
+
 router = APIRouter(
 	tags=["策略中心"],
 	responses={
@@ -630,6 +648,14 @@ async def start_strategy_api (
 				detail=result.get("error") or "live 策略仅允许在 production 环境启动",
 			)
 
+		# 2026-11-27（T2-2.1）：准入未通过 → 409 并透出具体缺项，
+		# 否则前端只显示"启动失败"，无从知道缺哪条（评审 M5）。
+		if _result_error_code(result) == ErrorCode.ADMISSION_NOT_READY:
+			raise HTTPException(
+				status_code=status.HTTP_409_CONFLICT,
+				detail=_admission_error_detail(result),
+			)
+
 		return result
 
 	except HTTPException:
@@ -943,6 +969,13 @@ async def resume_strategy_api (
 			raise HTTPException(
 				status_code=status.HTTP_403_FORBIDDEN,
 				detail=result.get("error") or "live 策略仅允许在 production 环境恢复",
+			)
+
+		# 2026-11-27（T2-2.1）：恢复同样受实盘准入门约束 → 409 透出缺项
+		if _result_error_code(result) == ErrorCode.ADMISSION_NOT_READY:
+			raise HTTPException(
+				status_code=status.HTTP_409_CONFLICT,
+				detail=_admission_error_detail(result),
 			)
 
 		return result

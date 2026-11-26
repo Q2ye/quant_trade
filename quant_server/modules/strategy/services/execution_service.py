@@ -8,7 +8,7 @@ v2.0: 接入 EventEngine，通过事件通知 StrategyManager 引擎执行实际
 """
 import logging
 from datetime import datetime
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Tuple
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -65,6 +65,67 @@ class ExecutionService:
         self.strategy_repo = StrategyRepository(session)
         self.strategy_run_repo = StrategyRunRepository(session)
         self.trade_repo = TradeRepository(session)
+
+    def _check_live_admission(
+        self,
+        strategy: Any,
+        run_mode: RunMode,
+        force_admission: bool,
+        user_id: str,
+    ) -> Tuple[List[str], Optional[Dict[str, Any]]]:
+        """实盘准入门唯一判定点（T2-2 / T2-2.1）。
+
+        ``start_strategy`` 与 ``resume_strategy`` 共用：**任何**进入 running 的
+        live 路径都必须过这道门，否则"暂停再恢复"就能绕过准入（评审 T2-2.1 M4）。
+
+        Returns:
+            (warnings, block_response)：``block_response`` 非 None 时调用方直接返回它。
+        """
+        if run_mode != RunMode.LIVE:
+            return [], None
+
+        strategy_id = getattr(strategy, "id", "") or ""
+        admission = check_admission(
+            strategy_id,
+            strategy_type=getattr(strategy, "strategy_type", None),
+        )
+        action, warnings = admission_outcome(admission, run_mode, force_admission)
+
+        if action == "block":
+            detail = "；".join(admission.errors[:5])
+            logger.error("实盘准入未通过，拒绝 %s：%s", strategy_id, detail)
+            return warnings, {
+                "success": False,
+                "error": f"策略未通过实盘准入：{detail}",
+                "error_code": ErrorCode.ADMISSION_NOT_READY,
+                # 顶层字段供 service 层调用方；data 供 HTTP 层透出
+                "admission_errors": admission.errors,
+                "admission_record": str(admission.path),
+                "data": {
+                    "error": f"策略未通过实盘准入：{detail}",
+                    "error_code": ErrorCode.ADMISSION_NOT_READY,
+                    "admission_errors": admission.errors,
+                    "admission_record": str(admission.path),
+                },
+            }
+
+        if action == "warn":
+            if force_admission:
+                logger.error(
+                    "[ADMISSION-FORCED] 实盘准入未通过，按 force_admission "
+                    "强制放行 strategy=%s user=%s 详情：%s",
+                    strategy_id,
+                    user_id,
+                    "；".join(admission.errors[:5]),
+                )
+            else:
+                logger.warning(
+                    "实盘准入未通过（warn 模式放行，切换 enforce 前须补齐记录）"
+                    "%s：%s",
+                    strategy_id,
+                    "；".join(admission.errors[:5]),
+                )
+        return warnings, None
 
     async def start_strategy(
             self,
@@ -145,53 +206,15 @@ class ExecutionService:
                     "error_code": ErrorCode.LIVE_PRODUCTION_ONLY,
                 }
 
-            # 2026-11-26（T2-2）：实盘准入门——结构校验 06 标准 §四 的申报与
-            # ①层 B1–B5 结论。默认 warn 只告警；ADMISSION_ENFORCEMENT=enforce
-            # 时拒绝未达标的 live 启动（除非调用方 force_admission=True 二次确认）。
-            admission_warnings: List[str] = []
-            if run_mode == RunMode.LIVE:
-                admission = check_admission(
-                    strategy_id, strategy_type=getattr(strategy, "strategy_type", None)
-                )
-                action, _warn = admission_outcome(
-                    admission, run_mode, force_admission
-                )
-                admission_warnings = _warn
-                if action == "block":
-                    _detail = "；".join(admission.errors[:5])
-                    logger.error(
-                        "实盘准入未通过，拒绝启动 %s：%s", strategy_id, _detail
-                    )
-                    return {
-                        "success": False,
-                        "error": f"策略未通过实盘准入：{_detail}",
-                        "error_code": ErrorCode.ADMISSION_NOT_READY,
-                        # 顶层字段供 service 层调用方；data 供 HTTP 层透出
-                        "admission_errors": admission.errors,
-                        "admission_record": str(admission.path),
-                        "data": {
-                            "error": f"策略未通过实盘准入：{_detail}",
-                            "error_code": ErrorCode.ADMISSION_NOT_READY,
-                            "admission_errors": admission.errors,
-                            "admission_record": str(admission.path),
-                        },
-                    }
-                if action == "warn":
-                    if force_admission:
-                        logger.error(
-                            "[ADMISSION-FORCED] 实盘准入未通过，按 force_admission "
-                            "强制放行 strategy=%s user=%s 详情：%s",
-                            strategy_id,
-                            user_id,
-                            "；".join(admission.errors[:5]),
-                        )
-                    else:
-                        logger.warning(
-                            "实盘准入未通过（warn 模式放行，切换 enforce 前须补齐记录）"
-                            "%s：%s",
-                            strategy_id,
-                            "；".join(admission.errors[:5]),
-                        )
+            # 2026-11-26（T2-2），2026-11-27（T2-2.1）：实盘准入门——结构校验
+            # 06 标准 §四 的申报与 ①层 B1–B5 结论。默认 warn 只告警；
+            # ADMISSION_ENFORCEMENT=enforce 时拒绝未达标的 live 启动
+            # （除非调用方 force_admission=True 二次确认，留 [ADMISSION-FORCED] 痕迹）。
+            admission_warnings, _blocked = self._check_live_admission(
+                strategy, run_mode, force_admission, user_id
+            )
+            if _blocked is not None:
+                return _blocked
 
             # 获取或设置初始资金（v6.13: 默认用 DB allocated_capital，而非硬编码 100 万。
             # 原 bug：实盘策略 allocated_capital=1万，但未传 capital 时默认 100 万 →
@@ -502,6 +525,7 @@ class ExecutionService:
             self,
             strategy_id: str,
             user_id: str,
+            force_admission: bool = False,
     ) -> Dict[str, Any]:
         """
         恢复策略
@@ -509,6 +533,8 @@ class ExecutionService:
         Args:
             strategy_id: 策略ID
             user_id: 用户ID
+            force_admission: 准入未达标时是否强制放行（与 start_strategy 同义，
+                留 ``[ADMISSION-FORCED]`` ERROR 痕迹）
 
         Returns:
             恢复结果
@@ -535,6 +561,29 @@ class ExecutionService:
                     "error": "live 策略仅允许在 production 环境恢复",
                     "error_code": ErrorCode.LIVE_PRODUCTION_ONLY,
                 }
+
+            # T2-2.1：恢复 live 同样要过实盘准入门 —— 否则"启动被拒 → 改一下状态 →
+            # 恢复"就能绕过准入门（评审 M4）。门与 start_strategy 共用同一判定点。
+            _resume_mode = getattr(strategy, "run_mode", "live")
+            try:
+                _resume_run_mode = (
+                    RunMode(_resume_mode) if isinstance(_resume_mode, str) else _resume_mode
+                )
+            except ValueError:
+                # DB 脏值/手工改写：旧路径（can_run_live）对未知 run_mode 按 live 处理，
+                # 这里保持一致并留痕，避免返回不可读的 "'LIVE' is not a valid RunMode"
+                # （评审 F4）。
+                logger.warning(
+                    "恢复策略: run_mode=%r 无法识别，按 live 处理 %s",
+                    _resume_mode,
+                    strategy_id,
+                )
+                _resume_run_mode = RunMode.LIVE
+            _admission_warnings, _blocked = self._check_live_admission(
+                strategy, _resume_run_mode, force_admission, user_id
+            )
+            if _blocked is not None:
+                return _blocked
 
             # v2.1: 检查转换合法性
             from_status = StrategyLifecycleStatus(strategy.status)

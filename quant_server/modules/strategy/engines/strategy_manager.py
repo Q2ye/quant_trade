@@ -73,6 +73,48 @@ def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     return _b.__import__(name, globals, locals, fromlist, level)
 
 
+def _recovery_blocked_by_admission(
+    strategy_id: str, strategy_type: Any = None, run_mode: Any = None
+) -> Tuple[bool, List[str]]:
+    """重启恢复是否因实盘准入被拒（T2-2.1）。
+
+    独立成模块级纯函数的原因：`_recover_running_strategies` 需要真实 DB 才能跑，
+    把判定抽出来后可以直接单测"准入不过 → 不恢复"，而不是靠 grep 源码自证。
+
+    Args:
+        run_mode: 该策略的运行模式（DB 的 ``row[6]``）。只有 ``live`` 才过准入——
+            paper/backtest 不受准入门约束（与 ``ExecutionService._check_live_admission``
+            的"非 live 直接放行"保持一致）。缺省视为 live（fail-closed）。
+
+    Returns:
+        (blocked, errors)：``blocked=True`` 时调用方应跳过该策略的自动恢复。
+    """
+    from modules.strategy.constants import RunMode
+    from modules.strategy.services.admission_gate import (
+        admission_outcome,
+        check_admission,
+    )
+
+    resolved_mode = RunMode.LIVE
+    if run_mode is not None:
+        try:
+            resolved_mode = RunMode(str(run_mode).strip().lower())
+        except ValueError:
+            logger.warning(
+                "重启恢复: run_mode=%r 无法识别，按 live 处理 %s", run_mode, strategy_id
+            )
+    if resolved_mode is not RunMode.LIVE:
+        return False, []
+
+    try:
+        admission = check_admission(strategy_id, strategy_type=strategy_type)
+        action, _warnings = admission_outcome(admission, resolved_mode, False)
+    except Exception as exc:  # 准入模块自身异常不得阻断启动
+        logger.error("重启恢复: 准入判定异常，按放行处理 %s: %s", strategy_id, exc)
+        return False, []
+    return action == "block", list(admission.errors)
+
+
 class StrategyManager(EngineBase):
     """
     策略管理器（重构后 v1.1）
@@ -2339,6 +2381,7 @@ class StrategyManager(EngineBase):
 
                 recovered = 0
                 failed = 0
+                admission_skipped = 0
 
                 for row in running_rows:
                     sid = row[0]
@@ -2349,6 +2392,19 @@ class StrategyManager(EngineBase):
                             sid, row[6])
                         continue
                     try:
+                        # T2-2.1：实盘准入门必须覆盖"重启自动恢复"——否则重启即绕过门。
+                        _blocked, _adm_errors = _recovery_blocked_by_admission(
+                            sid, row[3], row[6]
+                        )
+                        if _blocked:
+                            admission_skipped += 1
+                            logger.error(
+                                "重启恢复: 实盘准入未通过，跳过自动恢复 %s：%s",
+                                sid,
+                                "；".join(_adm_errors[:5]),
+                            )
+                            continue
+
                         # 检查是否已在内存中（避免重复加载）
                         if sid in self.strategies:
                             logger.info(f"重启恢复: 策略 {sid} 已在内存中，跳过")
@@ -2520,6 +2576,7 @@ class StrategyManager(EngineBase):
 
                 logger.info(
                     f"重启恢复完成: 成功 {recovered}, 失败 {failed}, "
+                    f"准入未过跳过 {admission_skipped}, "
                     f"总计 {len(running_rows)} 个策略"
                 )
 
