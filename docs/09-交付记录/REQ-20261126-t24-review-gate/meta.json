@@ -5,8 +5,13 @@
   "status": "DONE",
   "created": "2026-11-26",
   "updated": "2026-11-27",
-  "commits": [],
-  "scope": [],
+  "commits": ["e0c4e4d"],
+  "scope": [
+    "quant_server/modules/strategy/services/admission_gate.py",
+    "quant_server/tests/modules/test_strategy/test_admission_gate.py",
+    "docs/06-标准规范/06_策略实盘准入标准.md",
+    "docs/09-交付记录/REQ-20261126-t24-review-gate/"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-26 23:50",
