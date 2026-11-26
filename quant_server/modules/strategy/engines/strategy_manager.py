@@ -7,6 +7,7 @@ v1.1 重构: 移除硬编码注册，使用 StrategyRegistry；新增 handle_bar
 """
 import asyncio
 import logging
+import math
 from datetime import date, datetime, timedelta
 from typing import Dict, List, Any, Optional, Tuple, Type
 
@@ -113,6 +114,44 @@ def _recovery_blocked_by_admission(
         logger.error("重启恢复: 准入判定异常，按放行处理 %s: %s", strategy_id, exc)
         return False, []
     return action == "block", list(admission.errors)
+
+
+def _coerce_target_capital(raw: Any, strategy_name: str = "") -> float:
+    """把 `strategy_parameters.target_capital` 的原始值安全转成 float（T2-5 二次评审 P1）。
+
+    `param_value` 是 JSONB，库里实测存在 number/string/boolean/object/array 五种类型；
+    直接 ``float(raw)`` 遇到 object/array/非法字符串会抛异常，而日终同步在 for 循环里
+    批量处理多个策略 —— 一条坏值不该中断**所有**独立 live 策略的 sizing 同步。
+
+    返回 0.0 表示"未声明或不可用"（调用方按"未校验"处理，不钳制）。
+    """
+    if raw is None or isinstance(raw, bool):
+        # bool 是 int 的子类：float(True)=1.0 会被静默当成"1 元目标仓位"，
+        # 进而把账户权益钳到 0.3 元（二次评审 P1 实测），必须显式排除。
+        if isinstance(raw, bool):
+            logger.warning(
+                "S1 资金上限: 策略 %s 的 target_capital=%r 是布尔值，按未声明处理",
+                strategy_name or "?",
+                raw,
+            )
+        return 0.0
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        logger.warning(
+            "S1 资金上限: 策略 %s 的 target_capital=%r 无法解析为数值，按未声明处理",
+            strategy_name or "?",
+            raw,
+        )
+        return 0.0
+    if not math.isfinite(value) or value <= 0:
+        logger.warning(
+            "S1 资金上限: 策略 %s 的 target_capital=%r 非正或非有限，按未声明处理",
+            strategy_name or "?",
+            raw,
+        )
+        return 0.0
+    return value
 
 
 class StrategyManager(EngineBase):
@@ -1163,7 +1202,6 @@ class StrategyManager(EngineBase):
 
     async def sync_standalone_strategy_capital(self) -> int:
         """把「未加入组合」的 running+live 策略的 sizing 基准同步为其绑定账户权益。
-
         B1 修复（2026-09-12）：`update_strategy_capital` 此前只被组合 rebalance 调用，
         因此不在任何组合里的实盘策略，其 `context.total_assets` 启动后**永不更新** ——
         sizing 基准恒为启动资金，净值上涨不加仓、下跌不减仓，与回测口径（每日同步
@@ -1186,13 +1224,19 @@ class StrategyManager(EngineBase):
         try:
             from sqlalchemy import text as _text
 
+            from modules.strategy.services.capital_limits import clamp_s1_capital
+
             async with self.session_factory() as session:
                 # 批量取策略与其绑定账户，避免 N+1
                 rows = (await session.execute(_text(
-                    "SELECT id, name, account_id FROM strategies "
-                    "WHERE run_mode = 'live' AND status = 'running' "
-                    "AND composite_group_id IS NULL AND account_id IS NOT NULL"
-                ))).fetchall()
+                    "SELECT s.id, s.name, s.account_id, "
+                    "       (SELECT sp.param_value FROM strategy_parameters sp "
+                    "         WHERE sp.strategy_id = s.id AND sp.param_name = :tcap "
+                    "         LIMIT 1) AS target_capital "
+                    "FROM strategies s "
+                    "WHERE s.run_mode = 'live' AND s.status = 'running' "
+                    "AND s.composite_group_id IS NULL AND s.account_id IS NOT NULL"
+                ), {"tcap": "target_capital"})).fetchall()
                 if not rows:
                     return 0
                 acct_ids = list({str(r[2]) for r in rows})
@@ -1209,7 +1253,9 @@ class StrategyManager(EngineBase):
 
         synced = 0
         to_persist: List[tuple] = []
-        for sid, sname, aid in rows:
+        for row in rows:
+            sid, sname, aid = row[0], row[1], row[2]
+            _target_cap = row[3] if len(row) > 3 else None
             context = self._contexts.get(str(sid))
             if context is None:
                 continue  # 已停止/未运行，无需同步
@@ -1220,6 +1266,16 @@ class StrategyManager(EngineBase):
                     sname, str(aid)[:8],
                 )
                 continue
+            # 2026-11-27（T2-5）：S1 资金上限同样作用于日终 sizing 同步，
+            # 否则 start 阶段钳制的值会在当晚被账户权益覆盖（= 上限只活一天）。
+            _tcap = _coerce_target_capital(_target_cap, strategy_name=sname)
+            _before = total
+            total, _cap_warnings = clamp_s1_capital(total, _tcap)
+            for _w in _cap_warnings:
+                logger.warning("S1 资金上限（日终同步）%s: %s", sname, _w)
+            if total < _before:
+                # 仅在真正发生钳制时收紧可用资金（未声明目标仓位时 total 不变，不动 avail）
+                avail = min(avail, total)
             old = float(getattr(context, "total_assets", 0) or 0)
             context.total_assets = total
             context.available_capital = avail

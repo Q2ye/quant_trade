@@ -7,6 +7,7 @@ v2.0: 接入 EventEngine，通过事件通知 StrategyManager 引擎执行实际
       ExecutionService 负责 DB 操作 + 事件发布，StrategyManager 负责策略加载和运行。
 """
 import logging
+import math
 from datetime import datetime
 from typing import Dict, List, Any, Optional, Tuple
 
@@ -17,6 +18,7 @@ from modules.strategy.services.admission_gate import (
     admission_outcome,
     check_admission,
 )
+from modules.strategy.services.capital_limits import TARGET_CAPITAL_PARAM, clamp_s1_capital
 from modules.strategy.constants import (
     StrategyLifecycleStatus,
     RunMode,
@@ -65,6 +67,29 @@ class ExecutionService:
         self.strategy_repo = StrategyRepository(session)
         self.strategy_run_repo = StrategyRunRepository(session)
         self.trade_repo = TradeRepository(session)
+
+    async def _get_target_capital(self, strategy_id: str) -> float:
+        """策略声明的目标仓位（``strategy_parameters.target_capital``，元；T2-5）。
+
+        未声明/查询失败一律返回 ``0.0`` —— 走"未校验"分支，不让 S1 上限变成
+        启动前置条件（口径定案见 capital_limits 模块 docstring）。
+        """
+        try:
+            from sqlalchemy import text
+
+            row = (
+                await self.session.execute(
+                    text(
+                        "SELECT param_value FROM strategy_parameters "
+                        "WHERE strategy_id = :sid AND param_name = :name"
+                    ),
+                    {"sid": strategy_id, "name": TARGET_CAPITAL_PARAM},
+                )
+            ).first()
+            return float(row[0]) if row and row[0] is not None else 0.0
+        except Exception as exc:  # 非致命：未声明就只告警不钳制
+            logger.warning("读取目标仓位失败（S1 上限未校验）%s: %s", strategy_id, exc)
+            return 0.0
 
     def _check_live_admission(
         self,
@@ -223,12 +248,23 @@ class ExecutionService:
                 _db_cap = float(getattr(strategy, "allocated_capital", 0) or 0)
                 capital = _db_cap if _db_cap > 0 else 1000000.0
 
-            if capital <= 0:
+            if capital <= 0 or not math.isfinite(capital):
                 return {
                     "success": False,
-                    "error": "初始资金必须大于0",
+                    "error": "初始资金必须是大于0的有限数值",
                     "error_code": ErrorCode.STRATEGY_INSUFFICIENT_CAPITAL,
                 }
+
+            # 2026-11-27（T2-5 / 17 号 §1-6）：06 标准 §三要求 S1 小资金实盘
+            # 「资金 ≤ 目标仓位的 20–30%」。目标仓位取策略声明的
+            # strategy_parameters.target_capital（未声明则不钳制，只告警）。
+            if run_mode == RunMode.LIVE:
+                _target = await self._get_target_capital(strategy_id)
+                capital, _cap_warnings = clamp_s1_capital(capital, _target)
+                if _cap_warnings:
+                    admission_warnings = list(admission_warnings) + list(_cap_warnings)
+                    for _w in _cap_warnings:
+                        logger.warning("S1 资金上限: %s", _w)
 
             # v3.3: 获取当前策略版本用于溯源
             strategy_version_id = None
