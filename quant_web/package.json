@@ -8,7 +8,6 @@
     "build:release": "vite build --target esnext --minify terser",
     "preview": "vite preview",
     "test:unit": "vitest",
-    "test:e2e": "cypress open",
     "format": "prettier --write ."
   },
   "dependencies": {

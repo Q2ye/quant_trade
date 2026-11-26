@@ -98,7 +98,8 @@ npx vue-tsc --noEmit  # TypeScript 类型检查
 > | `pnpm test:e2e  # E2E（cypress open）` | ❌ **cypress 未安装**、无 `cypress/` 目录、`package.json` 无该依赖（仅在 `scripts` 里）→ 跑必然失败。**E2E 实际不存在**（现有前端测试只有 `tests/unit/` 下 3 个 vitest 文件） |
 > | 「husky + lint-staged **已配置**：提交时自动跑 prettier」 | ⚠️ **只有一半**：`lint-staged` 的配置与依赖在 `package.json` 里，但**无 `.husky/` 目录、无 `prepare` 脚本** → **git hook 未安装**，提交时不会真的触发 |
 >
-> 二者待办：要么补齐（安装 cypress / `npx husky init`），要么删掉对应表述。
+> **2026-11-27 T7-2 决定：删表述**（不补齐）——已从 `quant_web/package.json` 移除失效的 `test:e2e` 脚本；`husky`/`lint-staged` 依赖与配置暂时保留（无 `.husky/`，不会触发），若将来要启用请同时 `npx husky init` 并补 `prepare`，否则不要在任何文档里声称「提交时自动跑」。
+> E2E 实际不存在：前端测试只有 `quant_web/tests/unit/`（vitest）。
 
 ## 配置系统
 
