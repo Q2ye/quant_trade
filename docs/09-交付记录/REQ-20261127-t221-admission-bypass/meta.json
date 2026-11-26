@@ -5,8 +5,16 @@
   "status": "DONE",
   "created": "2026-11-27",
   "updated": "2026-11-27",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "8ce5b12"
+  ],
+  "scope": [
+    "quant_server/modules/strategy/services/execution_service.py",
+    "quant_server/modules/strategy/engines/strategy_manager.py",
+    "quant_server/api/routers/strategy_router.py",
+    "quant_server/tests/modules/test_strategy/test_admission_bypass.py",
+    "docs/09-交付记录/REQ-20261127-t221-admission-bypass/"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-27 00:12",
