@@ -5,8 +5,14 @@
   "status": "DONE",
   "created": "2026-11-27",
   "updated": "2026-11-27",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "38e565b"
+  ],
+  "scope": [
+    "quant_server/modules/data/services/research_service.py",
+    "quant_server/tests/modules/test_data/test_research_financial_pit.py",
+    "docs/09-交付记录/REQ-20261127-t41-factor-pit/"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-27 04:27",
