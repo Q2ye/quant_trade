@@ -5,8 +5,15 @@
   "status": "DONE",
   "created": "2026-11-27",
   "updated": "2026-11-27",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "4ad8024"
+  ],
+  "scope": [
+    "quant_server/core/engines/system/main_engine.py",
+    "quant_server/modules/data/__init__.py",
+    "quant_server/tests/core/test_engines/test_daily_pipeline_gate.py",
+    "quant_server/tests/modules/test_data/test_pregate_task_failures.py"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-27 04:00",
