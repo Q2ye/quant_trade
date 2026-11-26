@@ -912,10 +912,20 @@ class FactorResearchService:
 			)
 			raise
 		except Exception as e:
-			logger.warning(f"获取因子元数据失败，降级为标准因子清单: {type(e).__name__}: {e}")
-
-			# 如果数据库中没有，返回标准因子
-			return self._get_standard_factor_metadata(factor_name, category)
+			# ⚠️ DB 不可用/查询异常时**不得**回退注册表清单（17 号 §2-6 方向：
+			#   异常 raise 而非静默；该条原已标"已修"，本轮为二次加严）。
+			#   注册表 `factor_calculators` 现为 70 条，字段是
+			#   {factor_name, display_name, data_source, ...}；而 DB 路径返回
+			#   {factor_code, factor_name, parameters, created_at, ...} —— schema 不同，
+			#   静默回退等于给调用方一份"看起来成功"但字段语义不同的答案，
+			#   且无法与"库里就是这几个因子"区分。
+			#   注：库中确实没有因子时走的是上面的正常路径（返回 []），不会到这里。
+			logger.error(
+				f"获取因子元数据失败（数据库不可用或查询异常，按约定不回退注册表清单）: "
+				f"{type(e).__name__}: {e}",
+				exc_info=True,
+			)
+			raise
 
 	async def create_factor_definition (
 			self,
@@ -3083,9 +3093,12 @@ class FactorResearchService:
 		"""
 		获取标准因子元数据，委托因子计算器注册表查询。
 
-		本方法是 get_factor_metadata() 的兜底路径（fallback）。
-		优先从数据库 factor_definitions 表查询因子元数据；仅当
-		数据库中无对应记录时，才使用因子计算器注册表中的硬编码标准定义。
+		独立的标准因子元数据查询工具（委托 factor_calculators 的注册表）。
+
+		2026-11-27（T4-2）起**不再参与** get_factor_metadata() 的异常兜底：
+		该方法在 DB 不可用时直接 raise，避免把注册表清单冒充成"数据库里的因子"。
+		两者 schema 也不同（注册表含 data_source/display_name，无 factor_code/parameters），
+		所以兜底不只"少几条"，而是字段语义不一致 —— 这是不允许静默降级的根本原因。
 
 		Args:
 			factor_name: 因子名称（如 "pe"），None 时不按名称过滤
