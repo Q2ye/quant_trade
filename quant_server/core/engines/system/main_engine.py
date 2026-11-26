@@ -171,7 +171,8 @@ class MainEngine(EngineBase):
         self._schedule_manager = None
 
         # 2026-08 C15：日终任务注册表（依赖反转：模块注册，core 仅调度）
-        # 每项 (order, name, fn)；pre_gate=门之前（数据准备），post_gate=门之后（驱动）
+        # 每项 (order, name, fn, required)；pre_gate=门之前（数据准备），post_gate=门之后（驱动）
+        # required=True 的任务失败 → 门阻断 post_gate 驱动（2026-11-27 T3-3 / 17 号 §5-7）
         self._pre_gate_tasks: List[tuple] = []
         self._post_gate_tasks: List[tuple] = []
         # 夜间补充同步任务（00:00，独立于日终流水线）
@@ -243,6 +244,7 @@ class MainEngine(EngineBase):
 
     async def register_daily_task(
         self, name: str, fn: Callable, phase: str = "pre_gate", order: int = 0,
+        required: bool = False,
     ) -> None:
         """模块注册日终任务（2026-08 C15：依赖反转）。
 
@@ -252,11 +254,25 @@ class MainEngine(EngineBase):
             phase: "pre_gate"（数据准备，门之前）| "post_gate"（驱动，门之后）
             order: 显式执行顺序（同 phase 内升序）——顺序不依赖注册先后，
                    消除模块加载顺序的隐式依赖
+            required: 该任务失败是否**阻断后续策略驱动**（2026-11-27 T3-3）。
+                   默认 ``False``（保持"非致命"语义不变）；只有"数据准备失败即数据不可信"
+                   的任务才应设 ``True``。仅对 ``phase="pre_gate"`` 有意义。
         """
+        if required and phase != "pre_gate":
+            # 2026-11-27（T3-3 评审 F5）：post_gate 失败不阻断策略驱动，
+            # 该参数在此处会被忽略——显式提示，避免被误当成"必需的驱动任务"
+            logger.warning(
+                "日终任务 %s 声明了 required=True，但 phase=%s 时该标志被忽略"
+                "（只有 pre_gate 的失败会阻断策略驱动）",
+                name, phase,
+            )
         target = self._pre_gate_tasks if phase == "pre_gate" else self._post_gate_tasks
-        target.append((order, name, fn))
+        target.append((order, name, fn, bool(required)))
         target.sort(key=lambda x: x[0])
-        logger.info("日终任务已注册: [%s] %s (order=%s)", phase, name, order)
+        logger.info(
+            "日终任务已注册: [%s] %s (order=%s, required=%s)",
+            phase, name, order, bool(required),
+        )
 
     async def register_night_task(
         self, name: str, fn: Callable, order: int = 0,
@@ -292,22 +308,31 @@ class MainEngine(EngineBase):
     async def _run_daily_pipeline(self, today) -> None:
         """日终流水线（2026-08 C15）：pre_gate 任务 → 数据完整性门 → post_gate 任务。
 
-        每任务独立 try/except（非致命语义，与重构前一致）；任务内部保留原日志级别。
+        每任务独立 try/except：**非必需**任务失败仅告警（与重构前一致）；
+        **必需**（``required=True``）任务失败会收集任务名交给门，由门**阻断**驱动
+        （2026-11-27 T3-3 / 17 号 §5-7：派生值陈旧时原始表仍新鲜，门看不见）。
         """
         if not self._pre_gate_tasks and not self._post_gate_tasks:
             logger.warning("日终任务注册表为空（相关模块可能被禁用），流水线空转")
             return
 
         # ---- 阶段 1：数据准备（同步 → market_state → ETF 因子 → 结算）----
-        for _order, name, fn in self._pre_gate_tasks:
+        failed_required: List[str] = []
+        for _task in self._pre_gate_tasks:
+            # 兼容 3 元组（旧注册形态/外部直接 append）
+            _order, name, fn, _required = (tuple(_task) + (False,))[:4]
             try:
                 await fn(today)
             except Exception as e:
-                logger.warning("日终任务 %s 失败（非致命）: %s", name, e)
+                if _required:
+                    failed_required.append(name)
+                    logger.error("日终必需任务 %s 失败（将阻断策略驱动）: %s", name, e)
+                else:
+                    logger.warning("日终任务 %s 失败（非致命）: %s", name, e)
 
         # ---- 数据完整性门（双保险：内部 try/except + 外层兜底）----
         try:
-            gate_ok = await self._data_integrity_gate(today)
+            gate_ok = await self._data_integrity_gate(today, failed_tasks=failed_required)
         except Exception as e:
             logger.warning("数据完整性门异常: %s → 保守跳过驱动", e)
             gate_ok = False
@@ -316,7 +341,8 @@ class MainEngine(EngineBase):
             return
 
         # ---- 阶段 2：驱动（rebalance → 策略驱动）----
-        for _order, name, fn in self._post_gate_tasks:
+        for _task in self._post_gate_tasks:
+            _order, name, fn, _required = (tuple(_task) + (False,))[:4]
             try:
                 await fn(today)
             except Exception as e:
@@ -353,7 +379,7 @@ class MainEngine(EngineBase):
             logger.warning("夜班交易日判断失败，退化为工作日: %s", e)
             return day.weekday() < 5
 
-    async def _data_integrity_gate(self, today) -> bool:
+    async def _data_integrity_gate(self, today, failed_tasks: Optional[List[str]] = None) -> bool:
         """数据完整性校验门（2026-08 C15 抽取；2026-09-19 订正判据 + 附加校验）。
 
         仅依赖 shared 层（get_session_manager + 文本 SQL），core→shared 合法方向。
@@ -362,7 +388,18 @@ class MainEngine(EngineBase):
         ⚠️ 2026-09-19 订正：原判据 `MAX(trade_date) == today` 在**非交易日必然失败**
         （周末/节假日 `today` 不是交易日）→ **每个周一开盘前、每个长假后都会误停**。
         改为与**最近交易日**（`trade_calendar` 中 `<= today` 的最后一个 `is_open=true`）比对。
+
+        ⚠️ 2026-11-27（T3-3 / 17 号 §5-7）：新增 ``failed_tasks`` ——
+        日终**必需** pre_gate 任务失败时，原始表可能仍然新鲜（如 `market_state_update`
+        失败只会让派生值停在昨天），旧判据看不见 → 现在由流水线把失败任务名传进来，
+        **非空即阻断**。
         """
+        if failed_tasks:
+            logger.warning(
+                "数据完整性校验失败: 日终必需任务失败 %s → 跳过实盘策略驱动"
+                "（派生值可能陈旧，原始表判据看不见）", failed_tasks,
+            )
+            return False
         try:
             from shared.database.session import get_session_manager
             from sqlalchemy import text as _text
