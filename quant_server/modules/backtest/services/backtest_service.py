@@ -519,7 +519,7 @@ class BacktestService:
 				allocator_params = await self._default_composite_allocator_params(resolved_configs)
 				logger.info(
 					f"创建组合回测: 生成默认 allocator_params "
-					f"(熊0.7/0.3 震0.5/0.5 牛0/1) → {allocator_params}"
+					f"(熊0.9/0.1 震0.2/0.8 牛0/1) → {allocator_params}"
 				)
 
 			config_dict = {
@@ -585,7 +585,8 @@ class BacktestService:
 
 		防守策略（ETF底部等）承担熊/震荡防御、牛市让位进攻；
 		进攻策略在牛市获得全部资金。
-		权重：0(BEAR) 防守0.7/进攻0.3；1(RANGE) 0.5/0.5；2(BULL) 防守0/进攻1。
+		权重（与下方 2026-08 优化后的实现一致）：0(BEAR) 防守0.9/进攻0.1；
+		1(RANGE) 0.2/0.8；2(BULL) 防守0/进攻1。
 		key 用 allocator_id（与 CapitalAllocator 查表一致，避免 fallback 等权）。
 		"""
 		defense_ids, attack_ids = [], []
