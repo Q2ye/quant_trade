@@ -5,8 +5,17 @@
   "status": "DONE",
   "created": "2026-11-27",
   "updated": "2026-11-27",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "4b05b87"
+  ],
+  "scope": [
+    "quant_server/modules/strategy/services/model_registry.py",
+    "quant_server/modules/strategy/strategies/etf/bottom_strategy.py",
+    "quant_server/modules/strategy/services/training_service.py",
+    "quant_server/scripts/ops/model_registry.py",
+    "quant_server/tests/modules/test_strategy/test_model_registry.py",
+    "quant_server/storage/models/model_registry.json"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-27 07:18",
