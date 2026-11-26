@@ -22,6 +22,7 @@ from core.engines.types.entities import BarData
 from modules.strategy.constants import StrategyType, SignalDirection, SignalType
 from modules.strategy.models import TradingSignal
 from modules.strategy.strategies.base.base_strategy import BaseStrategy
+from modules.strategy.services import model_registry
 from modules.strategy.services.label_contract import positive_probability
 
 logger = logging.getLogger(__name__)
@@ -54,6 +55,8 @@ class LightGBMBottomStrategy(BaseStrategy):
 
     DEFAULT_PARAMS = {
         "model_path": "",
+        # T4-6：固定加载哪个已审批工件（内容哈希 id，见 services/model_registry.py）
+        "model_id": "",
         "threshold": 0.30,
         "max_single_position": 0.40,
         "max_positions": 5,
@@ -157,8 +160,33 @@ class LightGBMBottomStrategy(BaseStrategy):
         self._universe = list(etf_pool)
         logger.info("[%s] universe=%d ETFs", self.name, len(self._universe))
         model_path = self.parameters.get("model_path", "")
+        if model_path:
+            # 运维逃生舱：绕过注册表直接指定文件。刻意保留，但必须留痕（T4-6 提示项）
+            logger.warning(
+                "[%s] 使用显式 model_path 加载（绕过模型注册表审批）: %s",
+                self.name,
+                model_path,
+            )
         if not model_path:
-            model_path = self._find_latest_model()
+            requested = str(self.parameters.get("model_id", "") or "") or None
+            resolved, entry, reason = model_registry.resolve(requested)
+            if resolved is not None:
+                model_path = str(resolved)
+                logger.info(
+                    "[%s] 模型来自注册表: id=%s (approved=%s, file=%s)",
+                    self.name, entry.get("id"), reason, Path(model_path).name,
+                )
+            elif reason == "no-registry":
+                # 引导期：尚未建立注册表时退回版本盘点，但必须留痕
+                model_path = self._find_latest_model()
+                logger.warning(
+                    "[%s] 无模型注册表，回退按版本盘点加载（建议用 "
+                    "scripts/ops/model_registry.py 登记并审批）",
+                    self.name,
+                )
+            else:
+                # 注册表存在却解析不到：不得静默换成"最新"工件
+                raise RuntimeError(f"模型加载被拒绝: {reason}")
         if not model_path:
             logger.warning("[%s] 未找到模型文件", self.name)
             return

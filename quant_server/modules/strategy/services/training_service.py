@@ -59,6 +59,8 @@ DEFAULT_MULTICLASS_PARAMS = {
 }
 
 # 模型目录必须是 quant_server/storage/models（策略侧 _find_latest_model 也读这里）
+from modules.strategy.services import model_registry
+
 MODEL_DIR = Path(__file__).resolve().parents[3] / "storage" / "models"
 
 #: 三分类的类别数（与 label_contract.POSITIVE_CLASS=2 配套）
@@ -481,6 +483,24 @@ class TrainingService:
                 label_y=label_Y,
             )
             joblib.dump(artifact, model_path)
+            # T4-6：登记工件（登记 ≠ 审批；审批用 scripts/ops/model_registry.py approve）
+            try:
+                _entry = model_registry.record(
+                    model_path,
+                    {
+                        "label_type": artifact.get("label_type"),
+                        "num_class": artifact.get("num_class"),
+                        "positive_class": artifact.get("positive_class"),
+                        "auc_val": artifact["metadata"].get("auc_val"),
+                        "auc_test": float(auc_te),
+                        "threshold": float(best_t),
+                        "train_end": str(train_end),
+                        "val_end": str(val_end),
+                    },
+                )
+                logger.info("模型已登记: id=%s file=%s", _entry["id"], model_path.name)
+            except Exception as _reg_exc:  # 登记失败不应丢掉已落盘的工件
+                logger.error("模型登记失败（工件已落盘，需手工 record）: %s", _reg_exc)
             if progress_callback:
                 progress_callback("done", 1.0)
 

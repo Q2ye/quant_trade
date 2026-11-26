@@ -1,0 +1,35 @@
+{
+  "approved": "sha256:ce74d68f7695",
+  "entries": {
+    "sha256:12fc317842d9": {
+      "file": "etf_bottom_v3_20260816.joblib",
+      "id": "sha256:12fc317842d9",
+      "legacy": true,
+      "recorded_at": "2026-11-27T07:17:26",
+      "size": 46651
+    },
+    "sha256:88087a76e324": {
+      "file": "etf_bottom_v2_20260726.joblib",
+      "id": "sha256:88087a76e324",
+      "legacy": true,
+      "recorded_at": "2026-11-27T07:17:21",
+      "size": 55851
+    },
+    "sha256:ce74d68f7695": {
+      "file": "etf_bottom_v5_20260816.joblib",
+      "id": "sha256:ce74d68f7695",
+      "legacy": true,
+      "recorded_at": "2026-11-27T07:17:05",
+      "size": 29078
+    },
+    "sha256:fb94ba631622": {
+      "file": "etf_bottom_v1_20260721.joblib",
+      "id": "sha256:fb94ba631622",
+      "legacy": true,
+      "recorded_at": "2026-11-27T07:17:17",
+      "size": 264664
+    }
+  },
+  "history": [],
+  "version": 1
+}
