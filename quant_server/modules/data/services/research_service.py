@@ -2891,12 +2891,26 @@ class FactorResearchService:
 				return None
 			return v
 
-		update_data = {
-			"status": ResearchStatus.COMPLETED,
-			"completed_at": datetime.now(),
-			"result": _to_json(result),
-		}
-		await self.research_repo.update(task_result.data.id, update_data)
+		payload = _to_json(result)
+		saved = await self.research_repo.save_research_result(
+			research_id=research_id,
+			result=payload,
+			summary=payload.get("summary") or {},
+			report=payload.get("report") or None,
+			status=str(ResearchStatus.COMPLETED),
+			completed_at=datetime.now(),
+		)
+		if not saved.success:
+			logger.error(
+				"save_result: 研究结果落库失败 research=%s error=%s",
+				research_id,
+				saved.error,
+			)
+			return
+		logger.info(
+			"save_result: 研究结果已落库 research=%s（含 IC 证据列）",
+			research_id,
+		)
 
 	# ==================== 总结生成方法 ====================
 	@staticmethod

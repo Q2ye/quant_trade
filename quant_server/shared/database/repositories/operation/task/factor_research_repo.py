@@ -11,6 +11,8 @@
 3. 支持复杂状态管理和进度更新
 """
 
+import math
+from decimal import Decimal
 from typing import Dict, List, Any, Optional
 from datetime import datetime, date, timedelta
 from sqlalchemy import desc, and_, select, func
@@ -21,6 +23,64 @@ from shared.database.repositories.types import (
 	RepositoryResult, PaginationParams, PaginationResult
 )
 from shared.database.models.business_models import FactorResearch
+
+
+# DECIMAL(10, 4) 能表示 |x| < 10^6；超出或非有限的数值一律视为"没有该指标"
+# 必须"先量化再判界"：999999.99996 round 到 4 位会变成 1000000.0 从而溢出
+_METRIC_ABS_LIMIT = Decimal("1000000")
+
+
+def _metric_decimal (value: Any) -> Optional[Decimal]:
+	"""把研究结果里的数值收敛成 DECIMAL(10,4) 可写入的值。
+
+	NaN / inf / 非数值 / 超范围一律返回 None（宁可不写，也不写坏值）。
+	"""
+	if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+		return None
+	try:
+		num = float(value)
+	except (TypeError, ValueError, OverflowError):
+		return None
+	if not math.isfinite(num):
+		return None
+	dec = Decimal(repr(round(num, 4)))
+	if abs(dec) >= _METRIC_ABS_LIMIT:
+		return None
+	return dec
+
+
+def extract_research_metrics (
+		result: Dict[str, Any],
+		summary: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+	"""从研究结果里提取可落库的 IC 证据列。
+
+	只返回"确实取到值"的键，未取到的键不出现在结果里——避免用 NULL 覆盖已有值。
+	"""
+	metrics: Dict[str, Any] = {}
+	if not isinstance(result, dict):
+		return metrics
+
+	analysis = result.get("analysis_results")
+	analysis = analysis if isinstance(analysis, dict) else {}
+	ic_analysis = analysis.get("ic_analysis")
+	ic_analysis = ic_analysis if isinstance(ic_analysis, dict) else {}
+	quantile = analysis.get("quantile_analysis")
+	quantile = quantile if isinstance(quantile, dict) else {}
+	summary = summary if isinstance(summary, dict) else (result.get("summary") or {})
+
+	candidates = {
+		"ic_mean": ic_analysis.get("ic_mean"),
+		"ic_ir": ic_analysis.get("ic_ir"),
+		"top_minus_bottom": quantile.get("top_minus_bottom"),
+		"sharpe_ratio": analysis.get("sharpe_ratio", summary.get("sharpe_ratio")),
+	}
+	for key, raw in candidates.items():
+		dec = _metric_decimal(raw)
+		if dec is not None:
+			metrics[key] = dec
+	return metrics
+
 
 
 class FactorResearchRepository(BaseRepository[FactorResearch]):
@@ -274,7 +334,9 @@ class FactorResearchRepository(BaseRepository[FactorResearch]):
 			research_id: str,
 			result: Dict[str, Any],
 			summary: Optional[Dict[str, Any]] = None,
-			report: Optional[Dict[str, Any]] = None
+			report: Optional[Dict[str, Any]] = None,
+			status: Optional[str] = None,
+			completed_at: Optional[datetime] = None
 	) -> RepositoryResult[bool]:
 		"""
 		保存研究结果
@@ -312,18 +374,14 @@ class FactorResearchRepository(BaseRepository[FactorResearch]):
 			if report:
 				update_data['report'] = report
 
-			# 提取性能指标
-			if result.get('analysis_results', {}).get('ic_analysis'):
-				ic_analysis = result['analysis_results']['ic_analysis']
-				if 'ic_mean' in ic_analysis:
-					update_data['ic_mean'] = ic_analysis['ic_mean']
-				if 'ic_ir' in ic_analysis:
-					update_data['ic_ir'] = ic_analysis['ic_ir']
+			# 提取性能指标（结构化列：用于按 IC 排序/筛选与证据落库）
+			update_data.update(extract_research_metrics(result, summary))
 
-			if result.get('analysis_results', {}).get('quantile_analysis'):
-				quantile_analysis = result['analysis_results']['quantile_analysis']
-				if 'top_minus_bottom' in quantile_analysis:
-					update_data['top_minus_bottom'] = quantile_analysis['top_minus_bottom']
+			# 允许调用方一并推进状态（研究完成时 result 与 status 同一次 UPDATE 落库）
+			if status is not None:
+				update_data['status'] = status
+			if completed_at is not None:
+				update_data['completed_at'] = completed_at
 
 			# 执行更新
 			await self.update(task_id, update_data)

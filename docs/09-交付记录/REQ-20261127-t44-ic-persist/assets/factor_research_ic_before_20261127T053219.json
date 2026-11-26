@@ -1,0 +1,515 @@
+{
+  "generated_at": "2026-11-27T05:32:19",
+  "rows": [
+    {
+      "id": "9d9236aa-659d-48ae-9f4f-90c0a2ebde98",
+      "research_id": "research_e70b8cab",
+      "metrics": {
+        "ic_mean": -0.0037,
+        "ic_ir": -0.0157,
+        "top_minus_bottom": 0.0023
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "ee38a78f-95b3-449d-91ad-b22811f18e22",
+      "research_id": "research_52363708",
+      "metrics": {
+        "ic_mean": -0.0037,
+        "ic_ir": -0.0157,
+        "top_minus_bottom": 0.0023
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "c552b71a-c7f6-47d9-96af-0bab9a035301",
+      "research_id": "research_8c4b88ef",
+      "metrics": {
+        "ic_mean": -0.0029,
+        "ic_ir": -0.0125,
+        "top_minus_bottom": 0.0023
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "cea46024-353f-4777-8359-5b46c99e640c",
+      "research_id": "research_15679695",
+      "metrics": {
+        "ic_mean": 0.0026,
+        "ic_ir": 0.0109,
+        "top_minus_bottom": 0.0039
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "5f9f1ffa-c1af-41df-b7bd-49cd4d8784c7",
+      "research_id": "research_aeb60c99",
+      "metrics": {
+        "ic_mean": -0.0028,
+        "ic_ir": -0.0145,
+        "top_minus_bottom": 0.0026
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "b29422bc-5fde-46ce-8b44-56dbd0aa419f",
+      "research_id": "research_f157694c",
+      "metrics": {
+        "ic_mean": -0.0021,
+        "ic_ir": -0.0077,
+        "top_minus_bottom": 0.0044
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "27abf7f9-8572-40c1-8c83-1a1615545f8f",
+      "research_id": "research_6033be56",
+      "metrics": {
+        "ic_mean": -0.0034,
+        "ic_ir": -0.024,
+        "top_minus_bottom": 0.002
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "87af58f4-b793-4182-bdba-c6bfabb65284",
+      "research_id": "research_a783884f",
+      "metrics": {
+        "ic_mean": 0.0087,
+        "ic_ir": 0.0852,
+        "top_minus_bottom": 0.0015
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "c86f3d79-7220-4656-b2e0-91afc42b246d",
+      "research_id": "research_0bf98258",
+      "metrics": {
+        "ic_mean": -0.0018,
+        "ic_ir": -0.0196,
+        "top_minus_bottom": 0.0004
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "60fe3f20-56b5-4e95-84ea-8d3ddf8d5315",
+      "research_id": "research_f58a0050",
+      "metrics": {
+        "ic_mean": 0.0073,
+        "ic_ir": 0.0775,
+        "top_minus_bottom": 0.0009
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "6f3f9822-e13c-4821-a4c9-f17c1a2fac3b",
+      "research_id": "research_4121e993",
+      "metrics": {
+        "ic_mean": 0.0066,
+        "ic_ir": 0.0536,
+        "top_minus_bottom": -0.0002
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "ee8a63e4-6890-44e0-ba7a-37155f56000b",
+      "research_id": "research_80d6aad0",
+      "metrics": {
+        "ic_mean": -0.0108,
+        "ic_ir": -0.09,
+        "top_minus_bottom": 0.0202
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "3314367d-20a9-43e2-8075-1a0f39936432",
+      "research_id": "research_6cb51ae6",
+      "metrics": {
+        "ic_mean": -0.0044,
+        "ic_ir": -0.0141,
+        "top_minus_bottom": 0.01
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "85527fae-0316-47d1-af0c-d3b422a0967a",
+      "research_id": "research_40d7472e",
+      "metrics": {
+        "ic_mean": -0.0035,
+        "ic_ir": -0.0162,
+        "top_minus_bottom": 0.0222
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "84ad1a7a-13b2-4961-a972-79a9e737bd29",
+      "research_id": "research_75eb07df",
+      "metrics": {
+        "ic_mean": -0.0035,
+        "ic_ir": -0.0162,
+        "top_minus_bottom": 0.0222
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "cfc463d0-08aa-494c-a892-543a61e436b5",
+      "research_id": "research_58611854",
+      "metrics": {
+        "ic_mean": 0.0015,
+        "ic_ir": 0.0067,
+        "top_minus_bottom": 0.0061
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "32751ac2-6c87-4ae5-9af2-c01371e8fddd",
+      "research_id": "research_4157f188",
+      "metrics": {
+        "ic_mean": -0.0051,
+        "ic_ir": -0.0247,
+        "top_minus_bottom": 0.0152
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "17a0dad5-ef17-45dd-ba46-15c563ba6b20",
+      "research_id": "research_79eecd92",
+      "metrics": {
+        "ic_mean": 0.0185,
+        "ic_ir": 0.0732,
+        "top_minus_bottom": 0.0085
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "699a612c-a0b9-4216-bfbc-a807b8d8e1ed",
+      "research_id": "research_1125f93e",
+      "metrics": {
+        "ic_mean": 0.0005,
+        "ic_ir": 0.0019,
+        "top_minus_bottom": 0.0092
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "433be92b-7177-4af6-95af-0d4c64de8656",
+      "research_id": "research_4fbcbc7e",
+      "metrics": {
+        "ic_mean": -0.0028,
+        "ic_ir": -0.0132,
+        "top_minus_bottom": 0.0151
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "f9ab7b57-2803-4b61-80c5-14cc4e23dfa8",
+      "research_id": "research_98344157",
+      "metrics": {
+        "ic_mean": 0.0007,
+        "ic_ir": 0.0021,
+        "top_minus_bottom": 0.0027
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "22e8c430-8df7-4be3-98a7-d968d462dde6",
+      "research_id": "research_760a52b0",
+      "metrics": {
+        "ic_mean": -0.0017,
+        "ic_ir": -0.0142,
+        "top_minus_bottom": -0.0013
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "a7447a48-37cf-4736-8556-413f5d6e5fc2",
+      "research_id": "research_d7b4ae85",
+      "metrics": {
+        "ic_mean": 0.001,
+        "ic_ir": 0.0099,
+        "top_minus_bottom": 0.0004
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "bc6d6029-6291-4879-a4ec-911b27c74799",
+      "research_id": "research_c29a9f8c",
+      "metrics": {
+        "ic_mean": 0.0027,
+        "ic_ir": 0.0235,
+        "top_minus_bottom": 0.0008
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "0e3dccdb-4c5a-492e-8f40-a55751f76f34",
+      "research_id": "research_bebd6b3f",
+      "metrics": {
+        "ic_mean": -0.0043,
+        "ic_ir": -0.0129,
+        "top_minus_bottom": 0.0022
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "e636cd3d-2064-4fae-9a25-a67b68fe217f",
+      "research_id": "research_f9a963af",
+      "metrics": {
+        "ic_mean": -0.0029,
+        "ic_ir": -0.0125,
+        "top_minus_bottom": 0.0023
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "aabd6697-fe48-45ee-a2f4-cf85c838842f",
+      "research_id": "research_b82a4e8d",
+      "metrics": {
+        "ic_mean": 0.0079,
+        "ic_ir": 0.022,
+        "top_minus_bottom": 0.0029
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "c97e40ac-7533-4c86-8196-95ea5b0ff3e1",
+      "research_id": "research_34e47de0",
+      "metrics": {
+        "ic_mean": -0.0059,
+        "ic_ir": -0.0213,
+        "top_minus_bottom": 0.0034
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "89d8ad89-8206-497a-b355-e732d2cac77b",
+      "research_id": "research_cf9f01df",
+      "metrics": {
+        "ic_mean": -0.0067,
+        "ic_ir": -0.0204,
+        "top_minus_bottom": 0.0035
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "5c280223-a827-4a7a-872a-a02d92a50956",
+      "research_id": "research_e4a7a1fb",
+      "metrics": {
+        "ic_mean": -0.0077,
+        "ic_ir": -0.0254,
+        "top_minus_bottom": 0.0053
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "1287b632-9e11-4eeb-8b3e-6d31e4406b01",
+      "research_id": "research_c6f1194f",
+      "metrics": {
+        "ic_mean": -0.013,
+        "ic_ir": -0.0367,
+        "top_minus_bottom": -0.0007
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "81620577-fa39-4d08-8252-438ea48d9f28",
+      "research_id": "research_4060844c",
+      "metrics": {
+        "ic_mean": -0.0039,
+        "ic_ir": -0.0163,
+        "top_minus_bottom": 0.0024
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "f4e2cfc7-cc77-4c0d-81fe-316ac0be0d4d",
+      "research_id": "research_a2ff939d",
+      "metrics": {
+        "ic_mean": -0.0037,
+        "ic_ir": -0.0156,
+        "top_minus_bottom": 0.0022
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    },
+    {
+      "id": "1a0e7908-d2b1-4cd5-91f8-f887e2e13d23",
+      "research_id": "research_5cbcfa20",
+      "metrics": {
+        "ic_mean": -0.0029,
+        "ic_ir": -0.0125,
+        "top_minus_bottom": 0.0023
+      },
+      "before": {
+        "ic_mean": null,
+        "ic_ir": null,
+        "top_minus_bottom": null,
+        "sharpe_ratio": null
+      }
+    }
+  ]
+}
