@@ -5,7 +5,7 @@
 继承 EngineBase，管理告警的创建、分发和生命周期。
 订阅系统/风险/业务引擎的告警事件，统一路由到通知渠道。
 
-订阅事件：monitor.risk.alert.triggered, monitor.system.health.changed, monitor.trading.signal
+订阅事件：risk.alert.triggered, monitor.system.health.changed, monitor.trading.signal
 发布事件：monitor.alert.created, monitor.alert.notification.sent/failed
 """
 
@@ -72,7 +72,8 @@ class AlertEngine(EngineBase):
         # 注册事件处理器
         if self.event_engine:
             self.event_engine.register(
-                "monitor.risk.alert.triggered",
+                # 与 risk 模块的发布名一致（risk_engine.py / risk_manager.py 均发 RiskAlertTriggeredEvent）
+                "risk.alert.triggered",
                 self._handle_risk_alert,
             )
             self.event_engine.register(
