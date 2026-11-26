@@ -2347,13 +2347,22 @@ class FactorResearchService:
 			# 合并数据，按报告日期匹配
 			financial_data = {}
 			
-			# 处理财务报表数据
+			# 处理财务报表数据（PIT：按**报告期**归并成一条记录，记录上带"可见日"；
+			#   可见日 = 该期所有已公告子表公告日的最大值，导出时用它做索引 → 公告日前看不见）
+			_dropped_no_ann = 0
 			for stmt in financial_statements:
-				date_key = stmt.end_date
-				if date_key not in financial_data:
-					financial_data[date_key] = {}
+				if stmt.f_ann_date is None:
+					# 红线：公告日缺失的期次宁可不进因子，也不得用报告期冒充可见日
+					_dropped_no_ann += 1
+					continue
+				rec = financial_data.get(stmt.end_date)
+				if rec is None:
+					rec = {"report_date": stmt.end_date, "_visible": stmt.f_ann_date}
+					financial_data[stmt.end_date] = rec
+				else:
+					rec["_visible"] = max(rec["_visible"], stmt.f_ann_date)
 				# 使用模型中实际存在的属性
-				financial_data[date_key].update({
+				rec.update({
 					'basic_eps': float(stmt.basic_eps) if stmt.basic_eps else None,
 					'diluted_eps': float(stmt.diluted_eps) if stmt.diluted_eps else None,
 					'revenue': float(stmt.revenue) if stmt.revenue else None,
@@ -2393,10 +2402,16 @@ class FactorResearchService:
 				bs_result = await self.session.execute(bs_stmt)
 				bs_records = bs_result.scalars().all()
 				for bs in (bs_records or []):
-					bk = bs.end_date
-					if bk not in financial_data:
-						financial_data[bk] = {}
-					fd = financial_data[bk]
+					if bs.f_ann_date is None:
+						_dropped_no_ann += 1
+						continue
+					rec = financial_data.get(bs.end_date)
+					if rec is None:
+						rec = {"report_date": bs.end_date, "_visible": bs.f_ann_date}
+						financial_data[bs.end_date] = rec
+					else:
+						rec["_visible"] = max(rec["_visible"], bs.f_ann_date)
+					fd = rec
 					fd['total_assets'] = float(bs.total_assets) if bs.total_assets else None
 					fd['total_liab'] = float(bs.total_liab) if bs.total_liab else None
 					fd['total_cur_assets'] = float(bs.total_cur_assets) if bs.total_cur_assets else None
@@ -2443,22 +2458,29 @@ class FactorResearchService:
 					data['bps'] = data.get('bps')
 					data['float_shares'] = data.get('float_shares')
 
+			if _dropped_no_ann:
+				logger.warning(f"{ts_code} 有 {_dropped_no_ann} 期财报缺少公告日，已剔除（避免未来函数）")
 			if not financial_data:
 				return None
 
 			# 转换为DataFrame
 			df_data = []
 			for report_date, data in financial_data.items():
-				data['report_date'] = report_date
-				df_data.append(data)
+				row = dict(data)
+				row['ann_date'] = row.pop('_visible')
+				row['report_date'] = report_date
+				df_data.append(row)
 
 			if not df_data:
 				return None
 
 			df = pd.DataFrame(df_data)
+			df['ann_date'] = pd.to_datetime(df['ann_date'])
 			df['report_date'] = pd.to_datetime(df['report_date'])
-			df.set_index('report_date', inplace=True)
-			df.sort_index(inplace=True)
+			df.sort_values(['ann_date', 'report_date'], inplace=True)
+			# 同一公告日披露多期（如年报+快报）时保留报告期较新的一期
+			df.drop_duplicates(subset=['ann_date'], keep='last', inplace=True)
+			df.set_index('ann_date', inplace=True)
 
 			# 向前填充财务数据，使每个交易日都有对应的数据
 			# 获取日期范围
