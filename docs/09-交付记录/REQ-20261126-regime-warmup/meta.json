@@ -5,8 +5,12 @@
   "status": "DONE",
   "created": "2026-11-26",
   "updated": "2026-11-26",
-  "commits": [],
-  "scope": [],
+  "commits": ["28dcf29"],
+  "scope": [
+    "quant_server/modules/backtest/engines/backtest_engine.py",
+    "quant_server/tests/modules/test_backtest/test_regime_warmup.py",
+    "docs/09-交付记录/REQ-20261126-regime-warmup/"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-26 22:50",
