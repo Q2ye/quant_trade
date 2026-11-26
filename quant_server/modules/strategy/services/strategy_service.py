@@ -855,24 +855,41 @@ class StrategyService:
 				return None
 			params = await self.param_repo.get_by_strategy_id(strategy_id)
 			param_dict = {p.param_name: p.param_value for p in params}
+			code = strategy.code or ""
+
+			# 幂等：与最近一次快照的代码+参数完全一致时直接复用。
+			# 理由：strategy_versions 有 UNIQUE(strategy_id, version_number)，
+			# 而回测每次都会调本方法；不幂等会让重复回测把版本表撑爆并触发唯一冲突。
+			recent = await self.version_repo.get_by_strategy_id(
+				strategy_id, include_code=True, limit=1
+			)
+			if recent:
+				latest = recent[0]
+				if (latest.code_content or "") == code and (latest.parameters or {}) == param_dict:
+					logger.info(
+						f"策略版本复用: {strategy_id} v{latest.version_number} "
+						f"(代码与参数未变化, {change_reason})"
+					)
+					return latest.id
 
 			last_ver = await self.version_repo.get_latest_version_number(strategy_id)
 			new_ver = self._increment_version(last_ver)
 
-			version = await self.version_repo.create({
-				"strategy_id": strategy_id,
-				"version_number": new_ver,
-				"code_content": strategy.code or "",
-				"parameters": param_dict,
-				"is_current": True,
-				"description": f"Auto-snapshot: {change_reason}",
-				"created_at": datetime.now(),
-			})
+			version = await self.version_repo.create_version(
+				strategy_id=strategy_id,
+				version_number=new_ver,
+				code_content=code,
+				parameters=param_dict,
+				description=f"Auto-snapshot: {change_reason}",
+				is_current=False,
+			)
+			# 唯一 current 不变量：本次版本置当前、其余全置否（单条 UPDATE）
 			await self.version_repo.unset_current_except(strategy_id, version.id)
 			logger.info(f"策略版本快照: {strategy_id} v{new_ver} ({change_reason})")
 			return version.id
 		except Exception as e:
-			logger.warning(f"策略版本快照失败（非致命）: {e}")
+			# 快照失败不阻断回测，但必须 ERROR 级留痕（此前为 warning，生产里等于静默）
+			logger.error(f"策略版本快照失败（回测将回退当前代码）: {e}")
 			return None
 
 	@staticmethod

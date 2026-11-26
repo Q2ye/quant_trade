@@ -6,7 +6,7 @@
 from datetime import datetime
 from typing import Optional, List, Dict, Any
 
-from sqlalchemy import select, and_, func, desc, case
+from sqlalchemy import select, and_, func, desc, case, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.exceptions import ValidationError
@@ -106,7 +106,10 @@ class StrategyVersionRepository(BaseRepository[StrategyVersion]):
 			query = query.where(
 				self.model.strategy_id == strategy_id
 			).order_by(
-				desc(self.model.created_at)
+				desc(self.model.created_at),
+				# created_at 同秒并列时（快照幂等比较取 limit=1）需稳定次序，
+				# 与 get_latest_version_number 的排序口径保持一致（T2-1 评审 F5）。
+				desc(self.model.id)
 			).limit(limit)
 
 			result = await self.session.execute(query)
@@ -204,10 +207,9 @@ class StrategyVersionRepository(BaseRepository[StrategyVersion]):
 			# 设置指定版本为当前版本
 			version = await self.get(version_id)
 			if version and version.strategy_id == strategy_id:
-				return await self.update(version_id, {
-					"is_current": True,
-					"updated_at": datetime.now()
-				})
+				# 注意：strategy_versions 模型无 updated_at 列（business_models.py:290-314），
+				# 写它会触发 CompileError（T2-1 评审 F2 修掉的同类缺陷），此处只写 is_current。
+				return await self.update(version_id, {"is_current": True})
 
 			return None
 		except Exception as e:
@@ -224,27 +226,88 @@ class StrategyVersionRepository(BaseRepository[StrategyVersion]):
 			更新的记录数
 		"""
 		try:
-			query = select(self.model).where(
-				and_(
-					self.model.strategy_id == strategy_id,
-					self.model.is_current == True
+			stmt = (
+				update(self.model)
+				.where(
+					and_(
+						self.model.strategy_id == strategy_id,
+						self.model.is_current == True  # noqa: E712 — SQL 布尔比较
+					)
 				)
+				.values(is_current=False)
 			)
-
-			result = await self.session.execute(query)
-			current_versions = result.scalars().all()
-
-			updated_count = 0
-			for version in current_versions:
-				await self.update(version.id, {
-					"is_current": False,
-					"updated_at": datetime.now()
-				})
-				updated_count += 1
-
-			return updated_count
+			result = await self.session.execute(stmt)
+			return result.rowcount or 0
 		except Exception as e:
 			raise RepositoryError(f"清除当前版本失败: {str(e)}")
+
+	async def get_latest_version_number (
+			self,
+			strategy_id: str
+	) -> Optional[str]:
+		"""
+		获取最近一次快照的版本号（供版本号递增）
+
+		排序口径是 created_at DESC + id DESC（id 仅作确定性 tiebreaker），
+		即"最近一次快照"，而非"版本号最大"——业务版本号可能与时间乱序。
+
+		Args:
+			strategy_id: 策略ID
+
+		Returns:
+			版本号字符串（如 "1.3"）；无快照时返回 None
+		"""
+		try:
+			query = (
+				select(self.model.version_number)
+				.where(self.model.strategy_id == strategy_id)
+				.order_by(
+					desc(self.model.created_at),
+					desc(self.model.id)
+				)
+				.limit(1)
+			)
+			result = await self.session.execute(query)
+			return result.scalar_one_or_none()
+		except Exception as e:
+			raise RepositoryError(f"获取最新版本号失败: {str(e)}")
+
+	async def unset_current_except (
+			self,
+			strategy_id: str,
+			version_id: str
+	) -> int:
+		"""
+		把该策略下除 version_id 之外的版本置为非当前，并把 version_id 置为当前
+
+		单条 UPDATE 同时完成两件事，保证"每个策略最多一个 current"不变量；
+		该不变量被破坏时 get_current_version 的 scalar_one_or_none 会抛
+		MultipleResultsFound，故此处一次性治理。幂等：重复调用结果相同。
+
+		Args:
+			strategy_id: 策略ID
+			version_id: 要保留为当前版本的版本ID
+
+		Returns:
+			受影响行数
+		"""
+		try:
+			stmt = (
+				update(self.model)
+				.where(
+					and_(
+						self.model.strategy_id == strategy_id,
+						# 只动"当前版本"与"目标版本"，其余行不动（减少写放大）
+						(self.model.is_current == True)  # noqa: E712 — SQL 布尔比较
+						| (self.model.id == version_id)
+					)
+				)
+				.values(is_current=(self.model.id == version_id))
+			)
+			result = await self.session.execute(stmt)
+			return result.rowcount or 0
+		except Exception as e:
+			raise RepositoryError(f"设置唯一当前版本失败: {str(e)}")
 
 	async def get_version_history (
 			self,

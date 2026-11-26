@@ -364,23 +364,37 @@ class BacktestService:
 			except Exception as e:
 				logger.error(f"获取策略参数失败: {str(e)}")
 
-			# ---- 2. v3.3: 获取策略版本 + 参数快照 ----
+			# ---- 2. v3.3/C9: 先快照（拿到本次要跑的版本 id），再绑定到任务 ----
+			# 顺序很关键：原实现"先读 current 版本、再快照"会让回测执行上一版代码，
+			# 与 :1525-1539「优先用版本快照」的意图相反（2026-11 修复）。
 			strategy_version_id = None
 			try:
-				from shared.database.repositories.strategy.management.strategy_version_repo import \
-					StrategyVersionRepository
-				version_repo = StrategyVersionRepository(self.db)
-				ver = await version_repo.get_current_version(str(request.strategy_id))
-				if ver:
-					strategy_version_id = ver.id
-			except Exception as _ve:
-				logger.debug(f"版本查找跳过: {_ve}")
-			try:
 				from modules.strategy.services.strategy_service import StrategyService
-				snap = StrategyService(self.db, None)
-				await snap.snapshot_strategy_version(str(request.strategy_id), "backtest")
+				snap = StrategyService(self.db)
+				strategy_version_id = await snap.snapshot_strategy_version(
+					str(request.strategy_id), "backtest"
+				)
 			except Exception as _se:
-				logger.debug(f"参数快照跳过: {_se}")
+				logger.error(f"参数快照失败: {_se}")
+
+			if not strategy_version_id:
+				# 快照不可用 → 回退当前版本，但必须留痕（此前为 debug，等于静默）
+				try:
+					from shared.database.repositories.strategy.management.strategy_version_repo import \
+						StrategyVersionRepository
+					version_repo = StrategyVersionRepository(self.db)
+					ver = await version_repo.get_current_version(str(request.strategy_id))
+					if ver:
+						strategy_version_id = ver.id
+						logger.warning(
+							f"快照不可用，回退当前版本 v{ver.version_number}: {request.strategy_id}"
+						)
+					else:
+						logger.warning(
+							f"无任何版本可用，回测将执行当前代码: {request.strategy_id}"
+						)
+				except Exception as _ve:
+					logger.error(f"版本查找失败: {_ve}")
 
 			# ---- 3. 创建回测任务主记录 ----
 			task = await self.task_repo.create({
@@ -1476,12 +1490,43 @@ class BacktestService:
 				StrategyType.CUSTOM, strategy_class
 			)
 
+			# ---- 版本快照（代码 + 参数）----
+			# 修复 2026-08（C9）：执行时优先用版本快照代码（此前记录快照却执行当前代码，回测不可复现）
+			# 修复 2026-11（T2-1 评审 F1）：参数同属快照 —— 只复用代码不复用参数，
+			# "可复现"只成立一半（改动 strategy_parameters 会静默改变历史回测结果）。
+			_exec_code = strategy.code
+			_snap_params = None
+			if getattr(task, "strategy_version_id", None):
+				try:
+					from shared.database.repositories.strategy.management.strategy_version_repo import (
+						StrategyVersionRepository,
+					)
+					_vrepo = StrategyVersionRepository(self.db)
+					_ver = await _vrepo.get(str(task.strategy_version_id))
+					if _ver and getattr(_ver, "code_content", None):
+						_exec_code = _ver.code_content
+						_ver_params = getattr(_ver, "parameters", None)
+						if isinstance(_ver_params, dict) and _ver_params:
+							_snap_params = dict(_ver_params)
+							logger.info(
+								f"回测 {task_id}: 使用版本快照参数 "
+								f"v{getattr(_ver, 'version_number', '?')} "
+								f"({len(_snap_params)} 项: {sorted(_snap_params.keys())})"
+							)
+					else:
+						logger.warning("版本快照无代码内容，回退当前代码: %s", task.strategy_id)
+				except Exception as _ver_e:
+					logger.warning("读取版本快照失败，回退当前代码: %s", _ver_e)
+
 			# ---- 获取策略参数 ----
 			parameters = await self._get_strategy_params(task.strategy_id)
+			# 快照参数覆盖实时表：快照代表"提交回测那一刻"的参数，实时表可能已被改。
+			if _snap_params:
+				parameters.update(_snap_params)
 			# 修复 2026-08（P1-4A）: 合并 backtest_parameters 中 strategy 类覆写参数。
 			# 此前 create_backtest_task 将请求 strategy_params 写入 backtest_parameters，
 			# 但此处只读 strategy_parameters 表 → 请求级参数覆写被静默忽略（死代码路径）。
-			# 合并顺序：strategy_parameters 表值 → backtest 任务覆写（后者优先）。
+			# 合并顺序：strategy_parameters 表值 → 版本快照 → backtest 任务覆写（后者优先）。
 			try:
 				from shared.database.repositories.strategy.backtest.parameter_repo import \
 					BacktestParameterRepository
@@ -1522,21 +1567,7 @@ class BacktestService:
 				slippage=float(config.get('slippage_rate', 0.0001)),
 			)
 
-			# 修复 2026-08（C9）：执行时优先用版本快照代码（此前记录快照却执行当前代码，回测不可复现）
-			_exec_code = strategy.code
-			if getattr(task, "strategy_version_id", None):
-				try:
-					from shared.database.repositories.strategy.management.strategy_version_repo import (
-						StrategyVersionRepository,
-					)
-					_vrepo = StrategyVersionRepository(self.db)
-					_ver = await _vrepo.get(str(task.strategy_version_id))
-					if _ver and getattr(_ver, "code_content", None):
-						_exec_code = _ver.code_content
-					else:
-						logger.warning("版本快照无代码内容，回退当前代码: %s", task.strategy_id)
-				except Exception as _ver_e:
-					logger.warning("读取版本快照失败，回退当前代码: %s", _ver_e)
+			# 修复 2026-08（C9）/ 2026-11（T2-1）：代码与参数均来自版本快照（见上）
 
 			await self.strategy_manager.load_strategy(
 				strategy_id=task.strategy_id,
@@ -2266,10 +2297,16 @@ class BacktestService:
 				await param_repo.create({"strategy_id": strategy.id, "param_name": key,
 				                         "param_type": type(value).__name__, "param_value": value})
 			version_repo = StrategyVersionRepository(self.db)
-			await version_repo.create({"strategy_id": strategy.id, "version_number": "1.0.0",
-			                           "code_content": scenario.code or "", "parameters": params,
-			                           "is_current": True, "description": f"从场景 {scenario_id} 晋升",
-			                           "created_at": datetime.now()})
+			# 走 create_version 而非裸 create：它会在 is_current=True 时先清理旧 current，
+			# 保持"每个策略最多一个 current"不变量（2026-11 与 1-1 版本绑定一并统一）
+			await version_repo.create_version(
+				strategy_id=strategy.id,
+				version_number="1.0.0",
+				code_content=scenario.code or "",
+				parameters=params,
+				description=f"从场景 {scenario_id} 晋升",
+				is_current=True,
+			)
 			from sqlalchemy import update as _up, text as _txt
 			await self.db.execute(_up(_txt("backtest_tasks")).where(_txt("scenario_id = :sid"))
 			                      .values(strategy_id=strategy.id), {"sid": scenario_id})
