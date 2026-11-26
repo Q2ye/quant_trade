@@ -5,8 +5,15 @@
   "status": "DONE",
   "created": "2026-11-27",
   "updated": "2026-11-27",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "fd1605d"
+  ],
+  "scope": [
+    "quant_server/scripts/data/seed_factor_definitions_etf.py",
+    "docs/sql/seed_factor_definitions.sql",
+    "quant_server/tests/scripts/test_seed_factor_definitions.py",
+    "docs/09-交付记录/REQ-20261127-t43-factor-registry/"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-27 05:04",
