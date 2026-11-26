@@ -5,8 +5,17 @@
   "status": "DONE",
   "created": "2026-11-27",
   "updated": "2026-11-27",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "b2117f5"
+  ],
+  "scope": [
+    "quant_server/modules/strategy/services/label_contract.py",
+    "quant_server/modules/strategy/services/training_service.py",
+    "quant_server/modules/strategy/strategies/etf/bottom_strategy.py",
+    "quant_server/api/routers/strategy_router.py",
+    "quant_server/tests/modules/test_strategy/test_training_ternary_label.py",
+    "docs/09-交付记录/REQ-20261127-t45-ternary-label/"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-27 05:48",
