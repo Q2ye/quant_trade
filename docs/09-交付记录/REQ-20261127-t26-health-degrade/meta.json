@@ -1,11 +1,11 @@
-{
+﻿{
   "req": "REQ-20261127-t26-health-degrade",
   "title": "1-7 策略失效降级接 monitor（T2-6）",
   "tier": "T1",
   "status": "DONE",
   "created": "2026-11-27",
   "updated": "2026-11-27",
-  "commits": [],
+  "commits": ["99a95fc"],
   "scope": [],
   "approvals": {
     "S1": {
