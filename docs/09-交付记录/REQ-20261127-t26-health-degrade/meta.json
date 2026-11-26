@@ -1,4 +1,4 @@
-﻿{
+{
   "req": "REQ-20261127-t26-health-degrade",
   "title": "1-7 策略失效降级接 monitor（T2-6）",
   "tier": "T1",
@@ -6,7 +6,13 @@
   "created": "2026-11-27",
   "updated": "2026-11-27",
   "commits": ["99a95fc"],
-  "scope": [],
+  "scope": [
+    "quant_server/modules/monitor/services/strategy_degrade_rules.py",
+    "quant_server/modules/monitor/services/strategy_health_service.py",
+    "quant_server/modules/monitor/engines/business_monitor.py",
+    "quant_server/modules/monitor/__init__.py",
+    "quant_server/tests/modules/test_monitor/test_strategy_degrade.py"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-27 01:15",
