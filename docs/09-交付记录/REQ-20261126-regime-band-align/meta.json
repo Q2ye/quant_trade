@@ -5,8 +5,15 @@
   "status": "DONE",
   "created": "2026-11-26",
   "updated": "2026-11-26",
-  "commits": [],
-  "scope": [],
+  "commits": ["5da4c39"],
+  "scope": [
+    "quant_server/shared/market_regime.py",
+    "quant_server/modules/strategy/engines/capital_allocator.py",
+    "quant_server/modules/strategy/strategies/rotation/high_vol_momentum_strategy.py",
+    "quant_server/modules/strategy/services/composite_service.py",
+    "quant_server/modules/strategy/strategies/etf/bottom_strategy.py",
+    "quant_server/tests/modules/test_strategy/test_regime_band_consistency.py"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-26 22:35",
