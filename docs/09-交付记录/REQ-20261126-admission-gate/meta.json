@@ -5,8 +5,14 @@
   "status": "DONE",
   "created": "2026-11-26",
   "updated": "2026-11-26",
-  "commits": [],
-  "scope": [],
+  "commits": ["3072fe9"],
+  "scope": [
+    "quant_server/modules/strategy/services/admission_gate.py",
+    "quant_server/modules/strategy/services/execution_service.py",
+    "quant_server/modules/strategy/constants.py",
+    "quant_server/scripts/quality/check_admission.py",
+    "quant_server/tests/modules/test_strategy/test_admission_gate.py"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-26 23:19",
