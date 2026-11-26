@@ -363,7 +363,10 @@ async def get_feature_sets_api(
 # ==================== 模型训练端点 (v3.4) ====================
 
 from pydantic import BaseModel, Field
-from modules.strategy.services.training_service import TrainingService
+from modules.strategy.services.training_service import (
+	DEFAULT_MULTICLASS_PARAMS,
+	TrainingService,
+)
 from shared.database.models.business_models import ModelTraining
 from shared.database.repositories.strategy.management.model_training_repo import ModelTrainingRepository
 
@@ -1051,6 +1054,52 @@ async def trigger_strategy_api(
 # ==================== 模块管理接口 ====================
 
 
+def _lgb_params_from_request(request) -> dict:
+    """把请求参数并到三分类默认值上（训练目标不可由请求覆盖）。
+
+    T4-5：历史上这里只传正则参数，`TrainingService.run` 于是按二分类默认值
+    训练三类标签，LightGBM 直接报错。默认值必须在这里显式并入，且保留
+    objective/num_class/metric 供训练历史排查。
+    """
+    return {
+        **DEFAULT_MULTICLASS_PARAMS,
+        "num_leaves": request.num_leaves,
+        "max_depth": request.max_depth,
+        "learning_rate": request.learning_rate,
+        "n_estimators": request.n_estimators,
+        "reg_alpha": request.reg_alpha,
+        "reg_lambda": request.reg_lambda,
+        "subsample": 0.8,
+        "colsample_bytree": 0.7,
+    }
+
+
+def _training_run_kwargs(request) -> dict:
+    """构造 `TrainingService.run` 的完整 kwargs（端点与后台任务共用）。
+
+    T4-5：`lgb_params` 只能来自 `_lgb_params_from_request`，避免"记录写
+    multiclass、真正训练传 binary"的漂移。
+    """
+    return {
+        "feature_set_ids": request.feature_set_ids or None,
+        "feature_codes": request.feature_codes or None,
+        "etf_pool": request.etf_pool or None,
+        "label_N": request.label_N,
+        "label_X": request.label_X,
+        "label_Y": request.label_Y,
+        "lgb_params": _lgb_params_from_request(request),
+    }
+
+
+async def _run_training_task(svc, request, task_id: str) -> None:
+    """后台执行训练（独立函数，便于用 fake svc 做行为测试）。"""
+    try:
+        result = await svc.run(task_id=task_id, **_training_run_kwargs(request))
+        logger.info(f"训练完成: {result['model_path']} AUC={result['auc_test']:.4f}")
+    except Exception as e:
+        logger.error(f"训练失败: {e}", exc_info=True)
+
+
 @router.post("/train/lgb")
 async def train_lgb_model_api(request: LgbTrainRequest, background_tasks: BackgroundTasks, current_user = Depends(get_current_user), db_session: AsyncSession = Depends(get_db_session)):
     """训练 LightGBM ETF 底部策略模型 — 创建任务记录后异步执行，前端轮询状态"""
@@ -1061,11 +1110,7 @@ async def train_lgb_model_api(request: LgbTrainRequest, background_tasks: Backgr
         status="pending",
         progress=0.0,
         label_N=request.label_N, label_X=request.label_X, label_Y=request.label_Y,
-        lgb_params={
-            "num_leaves": request.num_leaves, "max_depth": request.max_depth,
-            "learning_rate": request.learning_rate, "n_estimators": request.n_estimators,
-            "reg_alpha": request.reg_alpha, "reg_lambda": request.reg_lambda,
-        },
+        lgb_params=_lgb_params_from_request(request),
         feature_set_ids=request.feature_set_ids or None,
         feature_codes=request.feature_codes or None,
         etf_pool=request.etf_pool or None,
@@ -1075,24 +1120,9 @@ async def train_lgb_model_api(request: LgbTrainRequest, background_tasks: Backgr
     await db_session.commit()
 
     svc = TrainingService()
-    async def _train():
-        try:
-            result = await svc.run(
-                task_id=task_id,
-                feature_set_ids=request.feature_set_ids or None,
-                feature_codes=request.feature_codes or None,
-                etf_pool=request.etf_pool or None,
-                label_N=request.label_N, label_X=request.label_X, label_Y=request.label_Y,
-                lgb_params={"num_leaves": request.num_leaves, "max_depth": request.max_depth,
-                    "learning_rate": request.learning_rate, "n_estimators": request.n_estimators,
-                    "reg_alpha": request.reg_alpha, "reg_lambda": request.reg_lambda,
-                    "objective": "binary", "metric": "auc", "boosting_type": "gbdt",
-                    "verbosity": -1, "subsample": 0.8, "colsample_bytree": 0.7, "random_state": 42},
-            )
-            logger.info(f"训练完成: {result['model_path']} AUC={result['auc_test']:.4f}")
-        except Exception as e:
-            logger.error(f"训练失败: {e}", exc_info=True)
-    background_tasks.add_task(_train)
+    # v3（T4-5）：训练目标固定三分类；与任务记录共用同一构造函数，
+    # 避免"记录写 multiclass、真正训练传 binary"这类漂移
+    background_tasks.add_task(_run_training_task, svc, request, task_id)
     return success_response(data={"task_id": task_id, "status": "pending"}, message="训练任务已提交")
 
 

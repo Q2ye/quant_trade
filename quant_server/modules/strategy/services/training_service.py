@@ -27,7 +27,176 @@ from sklearn.preprocessing import StandardScaler
 
 logger = logging.getLogger(__name__)
 
-MODEL_DIR = Path(__file__).resolve().parent.parent.parent / "storage" / "models"
+# v3（T4-5）：三分类标签的默认训练参数。正类固定为"高质量底"（class 2），
+# 与 label_contract.POSITIVE_CLASS 一致；不再把三分压回二分。
+from modules.strategy.services.label_contract import (
+    LABEL_SEMANTICS,
+    LABEL_TYPE_TERNARY,
+    POSITIVE_CLASS,
+    build_targets,
+    label_distribution,
+    label_type_of,
+    positive_probability,
+)
+
+
+DEFAULT_MULTICLASS_PARAMS = {
+    "objective": "multiclass",
+    "num_class": 3,
+    "metric": "multi_logloss",
+    "boosting_type": "gbdt",
+    "num_leaves": 15,
+    "max_depth": 4,
+    "learning_rate": 0.03,
+    "n_estimators": 2000,
+    "subsample": 0.7,
+    "colsample_bytree": 0.5,
+    "reg_alpha": 2.0,
+    "reg_lambda": 5.0,
+    "min_child_samples": 50,
+    "random_state": 42,
+    "verbosity": -1,
+}
+
+# 模型目录必须是 quant_server/storage/models（策略侧 _find_latest_model 也读这里）
+MODEL_DIR = Path(__file__).resolve().parents[3] / "storage" / "models"
+
+#: 三分类的类别数（与 label_contract.POSITIVE_CLASS=2 配套）
+NUM_CLASS = 3
+
+
+def _assert_three_classes(model: Any) -> None:
+	"""确认模型真的产出 3 类。
+
+	LightGBM 的 `classes_` 是 numpy 数组——**不能用 `or []` 判空**，
+	数组的多元素真值判断会抛 `ValueError: truth value ... is ambiguous`，
+	真实的分类训练会在落盘前直接崩掉（T4-5 第四轮评审 B3）。
+	"""
+	classes = getattr(model, "classes_", None)
+	if classes is None:
+		raise RuntimeError("三分类模型没有 classes_，无法确认类别数")
+	try:
+		n = len(classes)
+	except TypeError:
+		raise RuntimeError(f"模型的 classes_ 不可度量: {classes!r}")
+	if n != NUM_CLASS:
+		raise RuntimeError(
+			"三分类训练产出的模型类数不是 3（训练窗口可能缺类）: "
+			f"classes={list(classes)}"
+		)
+	try:
+		label_set = {int(c) for c in classes}
+	except (TypeError, ValueError):
+		raise RuntimeError(f"模型的 classes_ 不是整数标签: {classes!r}")
+	if label_set != {0, 1, 2}:
+		raise RuntimeError(
+			"三分类模型的类别集合不是 {0,1,2}（篡改或标签缺失）: "
+			f"classes={sorted(label_set)}"
+		)
+
+
+def _resolve_lgb_params(lgb_params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """把调用方参数并到三分类默认值上，并硬校验训练目标。
+
+    T4-5：历史上请求只带正则参数，`run` 于是使用二分类默认值，三类标签
+    直接让 LightGBM 报错。合并默认值 + 校验集中在这里，便于单测与复用。
+    """
+    merged = {**DEFAULT_MULTICLASS_PARAMS, **(lgb_params or {})}
+    if str(merged.get("objective", "")) != "multiclass" or int(
+        merged.get("num_class", 0) or 0
+    ) != NUM_CLASS:
+        raise ValueError(
+            "训练目标必须是三分类（objective=multiclass, num_class=3）；"
+            f"收到 objective={merged.get('objective')!r}, "
+            f"num_class={merged.get('num_class')!r}"
+        )
+    return merged
+
+
+def _binary_auc(y_true: np.ndarray, proba_pos: np.ndarray) -> float:
+	"""正类 vs 其余的二值 AUC；只有一类样本时返回 0.0（不制造 nan）。"""
+	binary = (np.asarray(y_true) == POSITIVE_CLASS).astype(int)
+	if len(np.unique(binary)) < 2:
+		return 0.0
+	return float(roc_auc_score(binary, proba_pos))
+
+
+def _test_auc(
+	y_true: np.ndarray, proba_full: np.ndarray, proba_pos: np.ndarray
+) -> Tuple[float, float]:
+	"""测试集两个 AUC：三分类 OVR 宏平均 + 正类 vs 其余。
+
+	sklearn 的 OVR 宏平均要求 y_true 的类别数等于概率列数，2 类测试集直接调用会抛
+	ValueError——所以按实际类别数分支：3 类走 OVR，2 类退化为二值 AUC，1 类置 0。
+	"""
+	y = np.asarray(y_true)
+	classes = np.unique(y)
+	overall = 0.0
+	if len(classes) == NUM_CLASS and proba_full.shape[1] == NUM_CLASS:
+		overall = float(
+			roc_auc_score(y, proba_full, multi_class="ovr", average="macro")
+		)
+	return overall, _binary_auc(y, proba_pos)
+
+
+def build_training_artifact(
+	*,
+	model: Any,
+	feature_names: List[str],
+	scaler_params: Dict[str, List[float]],
+	threshold: float,
+	label_dist: Optional[Dict[str, Any]] = None,
+	num_class: int,
+	train_end: str,
+	val_end: str,
+	auc_val: float,
+	auc_test: float,
+	auc_test_binary: float,
+	logloss_val: float,
+	features_n: int,
+	n_train: int,
+	label_n: int,
+	label_x: float,
+	label_y: float,
+) -> Dict[str, Any]:
+	"""组装训练产物（纯函数，便于单测锁定契约）。
+
+	`num_class` 必须是 3：本 REQ 的契约是"训练目标=三分类"，若模型只产出 2 列概率
+	说明训练参数被覆盖回二分类，此时直接失败而不是产出语义错乱的工件。
+	"""
+	lt = label_type_of(int(num_class))
+	if lt != LABEL_TYPE_TERNARY:
+		raise RuntimeError(
+			f"训练目标要求三分类，但模型输出 {num_class} 列概率（label_type={lt}）"
+		)
+	dist = label_dist if label_dist is not None else {}
+	return {
+		"model": model,
+		"feature_names": list(feature_names),
+		"scaler_params": scaler_params,
+		"threshold": float(threshold),
+		"label_type": lt,
+		"num_class": int(num_class),
+		"positive_class": POSITIVE_CLASS,
+		"label_semantics": dict(LABEL_SEMANTICS),
+		"metadata": {
+			"train_end": train_end,
+			"val_end": val_end,
+			"auc_val": float(auc_val),
+			"auc_test": float(auc_test),
+			"auc_test_binary": float(auc_test_binary),
+			"logloss_val": float(logloss_val),
+			"label_distribution": dist,
+			"label_type": lt,
+			"features_n": int(features_n),
+			"n_train": int(n_train),
+			"label_N": label_n,
+			"label_X": label_x,
+			"label_Y": label_y,
+		},
+	}
+
+
 
 # ── 数据库配置（统一从 shared.config 读取，不再回退 dev 默认值）──
 def _default_db_config() -> dict:
@@ -173,17 +342,10 @@ class TrainingService:
         Returns:
             Dict: {model_path, auc_val, auc_test, threshold, features_n, ...}
         """
-        # 默认 LightGBM 参数 (v2: 二分类，加强正则化对抗74特征)
-        default_lgb = {
-            "objective": "binary", "metric": "auc",
-            "boosting_type": "gbdt", "num_leaves": 15, "max_depth": 4,
-            "learning_rate": 0.03, "n_estimators": 2000,
-            "subsample": 0.7, "colsample_bytree": 0.5,
-            "reg_alpha": 2.0, "reg_lambda": 5.0,
-            "min_child_samples": 50,
-            "random_state": 42, "verbosity": -1,
-        }
-        lgb_params = lgb_params or default_lgb
+        # 默认 LightGBM 参数（v3: 三分类，正类=高质量底；保留正则化设定）
+        # 调用方只传正则参数时也必须走三分类：显式合并默认值，再硬校验目标函数
+        # 单点校验在 _resolve_lgb_params 内（合并默认值 + objective/num_class）
+        lgb_params = _resolve_lgb_params(lgb_params)
         etf_pool = etf_pool or DEFAULT_ETF_POOL
 
         # 解析特征代码
@@ -219,16 +381,20 @@ class TrainingService:
             feats["trade_date"] = pd.to_datetime(feats["trade_date"])
             labels["trade_date"] = pd.to_datetime(labels["trade_date"])
             merged = feats.merge(labels, on=["ts_code", "trade_date"], how="inner")
-            # v2: 三分标签合并为二分（高质量底+低质量底 = 正样本）
-            y = (merged["target"].values >= 1).astype(int)
-            logger.info("合并样本: %d (正样本率 %.1f%%)", len(merged), y.mean() * 100)
+            # v3（T4-5）：保持三分类，不压回二分——"高质量底"与"低质量底"必须对模型可见
+            y = build_targets(merged)
+            _dist = label_distribution(y)
+            logger.info(
+                "合并样本: %d（class0=%d / class1=%d / class2=%d）",
+                len(merged), _dist["counts"][0], _dist["counts"][1], _dist["counts"][2],
+            )
 
             # 缺失值
             X = merged[feature_codes].copy()
             for col in feature_codes:
                 X[col] = merged.groupby("ts_code")[col].transform(lambda x: x.ffill().bfill())
             X = X.fillna(X.median())
-            # y already set above (ternary→binary)
+            # y 已是 0/1/2 三分类（T4-5），此后再不压缩
             date_arr = pd.to_datetime(merged["trade_date"])
 
             # 4. 数据划分
@@ -254,21 +420,21 @@ class TrainingService:
             model = lgb.LGBMClassifier(**lgb_params)
             model.fit(X_tr_s, y_tr,
                       eval_set=[(X_va_s, y_va)],
-                      eval_metric="auc",
+                      eval_metric="multi_logloss",
                       callbacks=[lgb.early_stopping(50)])
 
-            # 6. 阈值优化
-            proba = model.predict_proba(X_va_s)[:, 1]
-            baseline = y_va.mean()
+            # 6. 阈值优化（正类=高质量底，与训练目标同口径）
+            proba_va = positive_probability(model.predict_proba(X_va_s))
+            baseline = float((y_va == POSITIVE_CLASS).mean())
             best_t, best_score = 0.50, -np.inf
             for t in np.arange(0.30, 0.90, 0.02):
-                pred = (proba >= t).astype(int)
-                n = pred.sum()
+                pred = proba_va >= t
+                n = int(pred.sum())
                 if n > 0:
-                    wr = (y_va[pred == 1] == 1).mean()
+                    wr = float((y_va[pred] == POSITIVE_CLASS).mean())
                     score = (wr - baseline) * math.log(n + 1)
                     if score > best_score:
-                        best_score, best_t = score, t
+                        best_score, best_t = score, float(t)
 
             # 7. 测试集评估
             if progress_callback:
@@ -276,30 +442,44 @@ class TrainingService:
             if task_id:
                 await self._update_task(conn, task_id, status="running", progress=0.8)
             X_te_s = scaler.transform(X_te)
-            proba_te = model.predict_proba(X_te_s)[:, 1]
-            pred_te = (proba_te >= best_t).astype(int)
-            n_te = pred_te.sum()
-            wr_te = (y_te[pred_te == 1] == 1).mean() if n_te > 0 else 0
-            auc_te = roc_auc_score(y_te, proba_te)
-            logger.info("测试集: AUC=%.4f, signals=%d, win_rate=%.1f%%", auc_te, n_te, wr_te * 100)
+            proba_te_full = model.predict_proba(X_te_s)
+            proba_te = positive_probability(proba_te_full)
+            pred_te = proba_te >= best_t
+            n_te = int(pred_te.sum())
+            wr_te = float((y_te[pred_te] == POSITIVE_CLASS).mean()) if n_te > 0 else 0.0
+            # 三分类 OVR 宏平均 AUC + 二值化 AUC（正类 vs 其余），见 _test_auc
+            auc_te, auc_te_binary = _test_auc(y_te, proba_te_full, proba_te)
+            logger.info(
+                "测试集: AUC(ovr-macro)=%.4f / AUC(class2)=%.4f, signals=%d, win_rate=%.1f%%",
+                auc_te, auc_te_binary, n_te, wr_te * 100,
+            )
 
             # 8. 保存
+            _assert_three_classes(model)
             today = date.today().strftime("%Y%m%d")
-            model_path = MODEL_DIR / f"etf_bottom_v2_{today}.joblib"
-            artifact = {
-                "model": model,
-                "feature_names": feature_codes,
-                "scaler_params": {"mu": scaler.mean_.tolist(), "sigma": scaler.scale_.tolist()},
-                "threshold": float(best_t),
-                "label_type": "binary_merged",
-                "metadata": {
-                    "train_end": str(train_end), "val_end": str(val_end),
-                    "auc_val": float(model.best_score_["valid_0"]["auc"]) if model.best_score_ else 0,
-                    "auc_test": float(auc_te),
-                    "features_n": len(feature_codes), "n_train": len(X_tr),
-                    "label_N": label_N, "label_X": label_X, "label_Y": label_Y,
-                },
-            }
+            model_path = MODEL_DIR / f"etf_bottom_v3_{today}.joblib"
+            logloss_val = float(
+                model.best_score_["valid_0"]["multi_logloss"]
+            ) if model.best_score_ else 0.0
+            artifact = build_training_artifact(
+                model=model,
+                feature_names=feature_codes,
+                scaler_params={"mu": scaler.mean_.tolist(), "sigma": scaler.scale_.tolist()},
+                threshold=float(best_t),
+                label_dist=_dist,
+                num_class=int(proba_te_full.shape[1]),
+                train_end=str(train_end),
+                val_end=str(val_end),
+                auc_val=_binary_auc(y_va, proba_va),
+                auc_test=float(auc_te),
+                auc_test_binary=float(auc_te_binary),
+                logloss_val=logloss_val,
+                features_n=len(feature_codes),
+                n_train=len(X_tr),
+                label_n=label_N,
+                label_x=label_X,
+                label_y=label_Y,
+            )
             joblib.dump(artifact, model_path)
             if progress_callback:
                 progress_callback("done", 1.0)
@@ -307,7 +487,11 @@ class TrainingService:
             summary = {
                 "model_path": str(model_path),
                 "auc_val": artifact["metadata"]["auc_val"],
+                "logloss_val": artifact["metadata"]["logloss_val"],
                 "auc_test": float(auc_te),
+                "auc_test_binary": float(auc_te_binary),
+                "label_distribution": _dist,
+                "label_type": artifact["label_type"],
                 "threshold": float(best_t),
                 "features_n": len(feature_codes),
                 "n_samples": len(merged),

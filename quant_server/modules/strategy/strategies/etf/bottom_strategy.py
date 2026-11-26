@@ -22,6 +22,7 @@ from core.engines.types.entities import BarData
 from modules.strategy.constants import StrategyType, SignalDirection, SignalType
 from modules.strategy.models import TradingSignal
 from modules.strategy.strategies.base.base_strategy import BaseStrategy
+from modules.strategy.services.label_contract import positive_probability
 
 logger = logging.getLogger(__name__)
 
@@ -163,6 +164,23 @@ class LightGBMBottomStrategy(BaseStrategy):
             return
         artifact = joblib.load(model_path)
         self.model = artifact["model"]
+        # v3 三分类工件必须真的输出 3 列概率，否则说明训练参数被覆盖回二分类
+        label_type = str(artifact.get("label_type", "") or "")
+        num_class = artifact.get("num_class")
+        _classes = getattr(self.model, "classes_", None)
+        # 注意：LightGBM 的 classes_ 是 numpy 数组，不能用 `or []` 判空
+        n_classes = 0 if _classes is None else len(_classes)
+        # 同样不能用 `_classes or []`：numpy 数组真值判断会抛 ValueError
+        # 只在 ternary 分支计算标签集合：二进制工件不应因标签非整数而提前失败
+        if label_type == "ternary" and (
+            num_class != 3
+            or n_classes != 3
+            or (_classes is not None and {int(c) for c in _classes} != {0, 1, 2})
+        ):
+            raise RuntimeError(
+                f"模型工件声明三分类但契约不一致: {Path(model_path).name} "
+                f"label_type={label_type} num_class={num_class} classes={n_classes}"
+            )
         self.feature_names = artifact.get("feature_names", [])
         s = artifact.get("scaler_params", {})
         self.scaler_mu = s.get("mu", [])
@@ -173,9 +191,10 @@ class LightGBMBottomStrategy(BaseStrategy):
             if not hasattr(self.model, 'predict_proba') and t > 0.80:
                 t = t / 2.0
             self.parameters["threshold"] = t
-        logger.info("[%s] 模型已加载: %s, features=%d, threshold=%.2f",
+        logger.info("[%s] 模型已加载: %s, features=%d, threshold=%.2f, label_type=%s, classes=%d",
                     self.name, Path(model_path).name,
-                    len(self.feature_names), self.parameters["threshold"])
+                    len(self.feature_names), self.parameters["threshold"],
+                    label_type or "unknown", n_classes)
         if etf_pool and self.feature_names:
             self._load_factor_cache(etf_pool)
         # 标记 P4 确认缓冲区待恢复（延迟到 load_live_state 之后执行）
@@ -183,17 +202,54 @@ class LightGBMBottomStrategy(BaseStrategy):
         self._load_csi500_cache()
 
     @staticmethod
-    def _find_latest_model() -> str:
+    def _find_latest_model(model_dir=None) -> str:
+        """按文件名里的版本号数值排序选最新（字典序会把 v10 排在 v9 前）。
+
+        目录必须与 TrainingService.MODEL_DIR 一致（quant_server/storage/models），
+        否则训练产出的工件永远不会被自动发现。
+        """
         try:
-            try:
-                base = Path(__file__).resolve().parent.parent.parent.parent.parent
-            except NameError:
-                base = Path.cwd()
-            model_dir = base / "storage" / "models"
-            files = sorted(model_dir.glob("etf_bottom_v*.joblib"), reverse=True)
-            if files:
-                logger.info("自动发现模型: %s", files[0].name)
-                return str(files[0])
+            if model_dir is None:
+                try:
+                    base = Path(__file__).resolve().parent.parent.parent.parent.parent
+                except NameError:
+                    base = Path.cwd()
+                model_dir = base / "storage" / "models"
+            model_dir = Path(model_dir)
+            files = list(model_dir.glob("etf_bottom_v*.joblib"))
+            if not files:
+                return ""
+
+            def _version_key(path: Path):
+                stem = path.name.split("etf_bottom_v", 1)[-1]
+                head = stem.split("_", 1)[0]
+                try:
+                    return (int(head), path.stat().st_mtime)
+                except (TypeError, ValueError, OSError):
+                    return (-1, 0.0)
+
+            files.sort(key=_version_key, reverse=True)
+
+            # 三分类工件优先：历史遗留的 etf_bottom_v5_ 是二分类，
+            # 若只按版本号排序，新训练的 v3 三分类工件永远不会被自动加载。
+            def _is_ternary(path: Path) -> bool:
+                try:
+                    artifact = joblib.load(path)
+                except Exception:
+                    return False
+                if not isinstance(artifact, dict):
+                    return False
+                return (
+                    str(artifact.get("label_type", "") or "") == "ternary"
+                    and artifact.get("num_class") == 3
+                )
+
+            ternary = [f for f in files if _is_ternary(f)]
+            chosen = ternary[0] if ternary else files[0]
+            logger.info(
+                "自动发现模型: %s（三分类候选 %d 个）", chosen.name, len(ternary)
+            )
+            return str(chosen)
         except Exception as e:
             logger.warning("自动发现模型失败: %s", e)
         return ""
@@ -415,7 +471,9 @@ class LightGBMBottomStrategy(BaseStrategy):
                 import pandas as pd
                 proba_input = pd.DataFrame(features, columns=_fin)
             if hasattr(self.model, 'predict_proba'):
-                return float(self.model.predict_proba(proba_input)[0, 1])
+                # T4-5：按标签契约取概率——旧二分类工件（2 列）取 [:,1]，三分类新工件取 [:,2]（高质量底），
+                # 避免硬编码 [0, 1] 造成信号语义反转
+                return float(positive_probability(self.model.predict_proba(proba_input))[0])
             return float(self.model.predict(proba_input)[0])
         except Exception as e:
             logger.error("[%s] 预测失败: %s", self.name, str(e)[:200])
