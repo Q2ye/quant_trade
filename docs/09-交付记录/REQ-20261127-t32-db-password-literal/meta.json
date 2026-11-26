@@ -5,8 +5,8 @@
   "status": "DONE",
   "created": "2026-11-27",
   "updated": "2026-11-27",
-  "commits": [],
-  "scope": [],
+  "commits": ["0c0b0db"],
+  "scope": ["quant_server/shared/config/config_manager.py", "quant_server/tests/shared/test_config_password_guard.py", "docs/review/18-二期可执行任务清单-2026-11.md"],
   "approvals": {
     "S1": {
       "at": "2026-11-27 03:05",
