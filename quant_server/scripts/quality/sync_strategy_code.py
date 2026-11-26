@@ -21,6 +21,14 @@
     #    （切库由 .env 的 ENVIRONMENT 决定；不符则拒绝执行，避免以为在写 dev 其实连了 prod）
     .venv/Scripts/python.exe scripts/quality/sync_strategy_code.py --env dev
 
+    # ⑤ 豁免清单（默认 scripts/quality/sync_baseline.json）：冻结实例可登记，但必须带到期日
+    .venv/Scripts/python.exe scripts/quality/sync_strategy_code.py --baseline <path>
+    .venv/Scripts/python.exe scripts/quality/sync_strategy_code.py --no-baseline   # 看真实分叉数
+
+📌 **已接入收工检查**：`scripts/quality/check_all.py` 的「④ 巡检门」调用本脚本（只读），
+   有未豁免分叉即 FAIL。豁免必须写 `reason` 与 `until`，**到期自动失效并转红**（豁免不许变成永久绿灯）。
+
+
 ⚠️ **同步前三问**（本脚本会提示，但不会替你判断）：
     1. 该实例的 `strategy_parameters` 是否有覆盖？若覆盖里含**磁盘已删除的键**，
        同步后那些键会静默失效（回落到 DEFAULT_PARAMS）。
@@ -32,12 +40,19 @@
 import asyncio
 import difflib
 import hashlib
+import json
 import re
 import shutil
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+try:  # Windows 控制台/管道默认 GBK：中文与 ↔ 会 UnicodeEncodeError（check_all 用管道捕获）
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:  # pragma: no cover - 非 Windows 或已被重定向
+    pass
 
 #: 策略类名 → 磁盘文件（相对 quant_server/）
 CLASS_TO_FILE: Dict[str, str] = {
@@ -52,6 +67,84 @@ CLASS_TO_FILE: Dict[str, str] = {
 
 # 2026-09-15 移入 quality/ 后指向 scripts/_bak（保持与既有备份同处；.gitignore 已忽略 _bak/）
 BAK_DIR = Path(__file__).resolve().parent.parent / "_bak"
+
+#: 豁免清单（冻结实例允许分叉，但必须带到期日；见 --baseline / --no-baseline）
+BASELINE_PATH = Path(__file__).resolve().parent / "sync_baseline.json"
+
+
+def load_baseline(path: Path) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """读取并**结构校验**豁免清单，返回 (waivers, error)。
+
+    - 文件不存在 → ([], None)：不豁免任何实例（安全默认，不是错误）。
+    - 解析失败 / 结构不符 → ([], "原因")：调用方据此拒绝继续（fail-closed）。
+
+    逐条硬校验（防"一个手误把一大批实例全豁免"，见 02-设计 §契约）：
+    ``version == 1``、``strategy_id`` 为字符串且 **≥8 字符**、``reason`` 非空、``until`` 可被
+    ``date.fromisoformat`` 解析。任一不满足 → 整体不可用。
+    """
+    if not path.exists():
+        return [], None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 - 坏 JSON 必须显式报错而不是静默无豁免
+        return [], f"无法解析 {path.name}：{exc}"
+    if not isinstance(data, dict):
+        return [], f"{path.name} 顶层必须是对象"
+    if data.get("version") != 1:
+        return [], f"{path.name} 缺 version=1（当前 {data.get('version')!r}）"
+    waivers = data.get("waivers")
+    if not isinstance(waivers, list):
+        return [], f"{path.name} 缺 waivers 列表"
+    out: List[Dict[str, Any]] = []
+    for idx, item in enumerate(waivers):
+        where = f"{path.name} 第 {idx + 1} 条"
+        if not isinstance(item, dict):
+            return [], f"{where}必须是对象"
+        sid = item.get("strategy_id")
+        if not isinstance(sid, str) or len(sid.strip()) < 8:
+            return [], f"{where} strategy_id 必须是 ≥8 字符的字符串（收到 {sid!r}）"
+        reason = item.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            return [], f"{where} reason 必须是非空字符串"
+        try:
+            date.fromisoformat(str(item.get("until") or ""))
+        except ValueError:
+            return [], f"{where} until 必须是 YYYY-MM-DD（收到 {item.get('until')!r}）"
+        out.append(item)
+    return out, None
+
+
+def pick_waiver(
+    strategy_id: str, waivers: List[Dict[str, Any]], today: date
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """返回 (命中的豁免条目, 是否已过期)。未命中 → (None, False)。
+
+    匹配规则：实例 id **前缀**；多条命中时**优先未过期**、同等再取**最长前缀**
+    （避免一条过期的宽前缀遮住有效的窄前缀）。
+    到期判断：``until < today`` 即过期（当天仍有效）；缺/坏 ``until`` 视为过期（fail-closed）。
+    """
+    fresh: Optional[Tuple[Dict[str, Any], int]] = None
+    stale: Optional[Tuple[Dict[str, Any], int]] = None
+    for item in waivers:
+        prefix = str(item.get("strategy_id") or "").strip()
+        if not prefix or not strategy_id.startswith(prefix):
+            continue
+        try:
+            expired = date.fromisoformat(str(item.get("until") or "").strip()) < today
+        except ValueError:
+            expired = True
+        slot = stale if expired else fresh
+        if slot is None or len(prefix) > slot[1]:
+            if expired:
+                stale = (item, len(prefix))
+            else:
+                fresh = (item, len(prefix))
+    if fresh is not None:
+        return fresh[0], False
+    if stale is not None:
+        return stale[0], True
+    return None, False
+
 
 
 def norm(text: str) -> str:
@@ -97,12 +190,13 @@ async def main() -> int:
 
     # 未知长参数必须报错：否则拼错的 --aply / 文档里的 --env 会被静默忽略，
     # 结果在「以为是 A 模式」下跑了 B 模式（甚至写错库）。
-    allowed = {"--apply", "--diff", "--class", "--env"}
+    allowed = {"--apply", "--diff", "--class", "--env", "--baseline", "--no-baseline"}
     unknown = [a for a in sys.argv[1:] if a.startswith("--") and a not in allowed]
     if unknown:
         print(f"❌ 未知参数：{' '.join(unknown)}")
         print("可用：--apply [ID|名称片段] / --diff [ID|名称片段] / "
-              "--class <策略类名> [--apply] / --env dev|prod")
+              "--class <策略类名> [--apply] / --env dev|prod / "
+              "--baseline <path> / --no-baseline")
         return 2
 
     env_expect = None
@@ -116,9 +210,36 @@ async def main() -> int:
             print(f"❌ --env 只接受 dev / prod（收到 {env_expect}）")
             return 2
 
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    # 位置参数（供 --apply / --diff 使用）：必须跳过"取值的选项"后面那个值，
+    # 否则 `--baseline X --diff 4eab` 会把路径当成实例片段（评审 S2）。
+    value_opts = {"--baseline", "--env", "--class"}
+    args: List[str] = []
+    skip_next = False
+    for tok in sys.argv[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in value_opts:
+            skip_next = True
+            continue
+        if tok.startswith("--"):
+            continue
+        args.append(tok)
     apply_mode = "--apply" in sys.argv
     show_diff = "--diff" in sys.argv
+
+    if "--baseline" in sys.argv and "--no-baseline" in sys.argv:
+        print("❌ --baseline 与 --no-baseline 互斥（要么指定清单，要么禁用豁免）")
+        return 2
+    baseline_path = BASELINE_PATH
+    if "--baseline" in sys.argv:
+        idx = sys.argv.index("--baseline")
+        if idx + 1 >= len(sys.argv) or sys.argv[idx + 1].startswith("--"):
+            print("用法：--baseline <path>")
+            return 2
+        baseline_path = Path(sys.argv[idx + 1])
+    use_baseline = "--no-baseline" not in sys.argv
+
     root = Path(__file__).resolve().parents[2]  # 2026-09-15 移入 quality/ 后 +1 级
 
     pool = get_connection_pool()
@@ -268,15 +389,32 @@ async def main() -> int:
             return 0
 
         # ---- 巡检模式 ----
+        waivers: List[Dict[str, Any]] = []
+        if use_baseline:
+            waivers, base_err = load_baseline(baseline_path)
+            if base_err:
+                print(f"❌ 豁免清单不可用：{base_err}")
+                await pool.close()
+                return 2
+        today = date.today()
         print("=" * 78)
         print("磁盘 ↔ DB code 一致性巡检（live 实例）")
+        if use_baseline:
+            print(f"豁免清单：{baseline_path.name}（{len(waivers)} 条，到期自动失效）")
+        else:
+            print("豁免清单：已禁用（--no-baseline）—— 按真实分叉统计")
         print("=" * 78)
         disk_cache: Dict[str, str] = {}
         bad = 0
+        waived_n = 0
+        unchecked = 0
         for sid, name, status, cls, code in targets:
             rel = CLASS_TO_FILE.get(cls or "")
             if not rel:
-                print(f"  ⚪ {name[:30]:<32}{status:<9}未知策略类 {cls}")
+                # 未知策略类 = 巡检**没看过**这个实例，不能算通过（评审 M1：fail-open）
+                unchecked += 1
+                print(f"  ⚪ 未知策略类 {name[:30]:<32}{status:<9}"
+                      f"class={cls!r}（无法巡检，按失败计）")
                 continue
             if rel not in disk_cache:
                 disk_cache[rel] = (root / rel).read_text(encoding="utf-8")
@@ -284,19 +422,40 @@ async def main() -> int:
             if norm(disk) == norm(code):
                 print(f"  ✅ {name[:30]:<32}{status:<9}一致")
                 continue
-            bad += 1
             d_only, b_only = diff_stats(disk, code)
+            waiver, expired = pick_waiver(sid, waivers, today)
+            if waiver is not None and not expired:
+                waived_n += 1
+                print(f"  ⚏ 豁免 {name[:30]:<32}{status:<9}"
+                      f"磁盘独有 {d_only} 行 / DB 独有 {b_only} 行")
+                print(f"      原因：{waiver.get('reason')}")
+                print(f"      到期：{waiver.get('until')}（到期后自动计入分叉）")
+                continue
+            bad += 1
             flag = "🔴 DB 含独有修复" if has_unique_fix(disk, code) else "⚠️ 分叉"
+            if expired:
+                flag = "⚠️ 豁免过期"
             print(f"  {flag} {name[:30]:<32}{status:<9}"
                   f"磁盘独有 {d_only} 行 / DB 独有 {b_only} 行")
 
         print("-" * 78)
-        print(f"共 {len(targets)} 个 live 实例，{bad} 个分叉")
-        if bad:
+        extra = f"，{unchecked} 个无法巡检" if unchecked else ""
+        if waived_n:
+            print(f"共 {len(targets)} 个 live 实例，{bad} 个分叉{extra}，{waived_n} 个豁免")
+        else:
+            print(f"共 {len(targets)} 个 live 实例，{bad} 个分叉{extra}")
+        if not targets:
+            print("⚠️ 0 个 live 实例：巡检未实际生效（连错库？），按失败处理")
+            await pool.close()
+            return 2
+        if bad or unchecked:
             print("⚠️ 分叉不等于都要同步：**实例名带版本号的（如 v1.0-实盘）**"
                   "用当前磁盘文件覆盖会改变其身份 —— 先判断该实例是否还应存在。")
+            if waived_n:
+                print("   确实不该同步的，登记到 scripts/quality/sync_baseline.json"
+                      "（必须写 reason 与 until）。")
         await pool.close()
-        return 1 if bad else 0
+        return 1 if (bad or unchecked) else 0
 
 
 if __name__ == "__main__":
