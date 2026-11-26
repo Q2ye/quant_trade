@@ -33,6 +33,8 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
+from shared.market_regime import REGIME_GATE_BAND
+
 logger = logging.getLogger(__name__)
 
 
@@ -70,7 +72,11 @@ class CapitalAllocator:
         "vol_cap": 2.0,                   # 年化波动率上限
         "rp_blend_strength": 0.3,         # 风险平价混合强度: 0=纯 Regime, 1=纯 RP
         "rp_rebalance_freq": "monthly",   # RP 重算频率: daily/weekly/monthly
-        "regime_gate_band": 0.0,          # CSI500 vs MA250 偏离阈值（0=二元，与高波动 annual_gate_band 对齐，消除口径不一致）
+        # CSI500 vs MA250 偏离阈值（±3% 带，全系统单一来源 shared.market_regime.REGIME_GATE_BAND）。
+        # 2026-11-26 修正：原为 0.0（二元门），与高波动 annual_gate_band=0.03 并不对齐，
+        # 实测 2023-01~2026-11 共 940 个交易日中两口径 regime 不一致 164 天（17.45%），
+        # 且 band=0 时 RANGE 恒为 0 天 → 组合层从未走过 50/50 均衡分支。
+        "regime_gate_band": REGIME_GATE_BAND,
     }
 
     def __init__(
@@ -183,7 +189,7 @@ class CapitalAllocator:
             return self._force_regime
         if self._csi500_closes:
             from shared.market_regime import compute_regime
-            band = float(self._params.get("regime_gate_band", 0.03))
+            band = float(self._params.get("regime_gate_band", REGIME_GATE_BAND))
             return compute_regime(self._csi500_closes, trade_date, band)
         return 1  # 默认 RANGE
 

@@ -1,17 +1,25 @@
 # -*- coding: utf-8 -*-
 """统一市场 regime 判定（单一可信源）。
 
-策略择时、组合资金分配、回测 CapitalAllocator 三处统一调用本模块，
-口径一致：CSI500 收盘 vs MA250 ±band 带。
+策略择时、组合资金分配、回测 CapitalAllocator、组合实盘 regime 判定四处
+统一调用本模块，口径一致：CSI500 收盘 vs MA250 ±band 带。
 """
 
-from typing import Dict, Union
+from typing import Dict, Final, Union
+
+#: CSI500 vs MA250 的默认偏离带宽（±3%）。
+#:
+#: 全系统唯一来源（2026-11-26 收敛）：策略择时、组合资金分配、回测 CapitalAllocator、
+#: 组合实盘 regime 判定四处一律引用本常量，禁止再各写一份字面量。
+#: 历史教训：`capital_allocator` 曾写 0.0（二元门）、`bottom_strategy` 兜底写 0.01，
+#: 与声明口径 0.03 分叉，导致同一交易日组合层与策略层判定不同 regime。
+REGIME_GATE_BAND: Final[float] = 0.03
 
 
 def compute_regime(
     csi500_closes: Dict[Union[str, object], float],
     trade_date,
-    band: float = 0.03,
+    band: float = REGIME_GATE_BAND,
 ) -> int:
     """CSI500 收盘 vs MA250 ±band 判定市场 regime。
 

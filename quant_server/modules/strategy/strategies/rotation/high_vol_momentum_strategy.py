@@ -51,6 +51,7 @@ import pandas as pd
 from datetime import date, datetime
 from shared.utils.time_utils import BEIJING_TZ, beijing_now
 from shared.config.constants import SignalRejectReason
+from shared.market_regime import REGIME_GATE_BAND
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from core.engines.types.entities import BarData
@@ -140,7 +141,7 @@ class HighVolMomentumStrategy(BaseStrategy):
 
         # —— Regime（年线门） ——
         "use_annual_gate": True,         # CSI500 收盘<MA250 熊市
-        "annual_gate_band": 0.03,        # 年线门偏离阈值（±3%，统一 shared.market_regime）
+        "annual_gate_band": REGIME_GATE_BAND,  # 年线门偏离阈值（±3%，引用 shared.market_regime 单一来源）
 
         # —— v7.0 熊市分支（温和放量启动） ——
         # 熊市（年线下）不放量突破 → 空仓；放量突破+温和过滤 → 1只25%仓位
@@ -201,7 +202,7 @@ class HighVolMomentumStrategy(BaseStrategy):
         self.max_drawdown_pct = float(merged.get("max_drawdown_pct", 0.0))
         # Regime
         self.use_annual_gate = bool(merged.get("use_annual_gate", True))
-        self.annual_gate_band = float(merged.get("annual_gate_band", 0.03))
+        self.annual_gate_band = float(merged.get("annual_gate_band", REGIME_GATE_BAND))
         # v7.0 熊市分支参数
         self.bear_max_positions = int(merged.get("bear_max_positions", 1))
         self.bear_single_weight = float(merged.get("bear_single_weight", 0.25))

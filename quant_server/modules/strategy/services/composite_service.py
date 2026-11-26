@@ -573,7 +573,7 @@ class CompositeService:
                 return 1
             closes = {str(r[0])[:10]: float(r[1]) for r in rows}
             latest = max(closes.keys())
-            return compute_regime(closes, latest, 0.03)
+            return compute_regime(closes, latest)  # band 吃 REGIME_GATE_BAND 默认，单一来源
         except Exception as e:
             logger.warning(f"regime 判定失败(默认RANGE): {e}")
             return 1

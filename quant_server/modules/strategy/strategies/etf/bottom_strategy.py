@@ -11,6 +11,7 @@ import uuid
 from datetime import date, datetime
 from shared.utils.time_utils import BEIJING_TZ, beijing_now
 from shared.config.constants import SignalRejectReason
+from shared.market_regime import REGIME_GATE_BAND, compute_regime
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Set
 
@@ -94,7 +95,7 @@ class LightGBMBottomStrategy(BaseStrategy):
         # regime 判定带宽（CSI500 vs MA250 偏离阈值，2026-08 参数化）：
         # ±3% 回测验证最优（防守 +30.7%/组合 MDD -23%）；±1% 实测致震荡参与减少→组合 MDD -27% 恶化。
         # 组合中牛市防守让位由 allocator 处理（牛市 defense 0），无需收窄带宽。
-        "regime_gate_band": 0.03,
+        "regime_gate_band": REGIME_GATE_BAND,
         "market_target_position": {0: 0.55, 1: 0.75, 2: 0.0},
         # DB 连接参数已移除（2026-09-15）——曾在此硬编码 db_host/db_port/db_user/
         # db_password/db_name（含明文口令），违反「严禁硬编码凭证」。
@@ -346,26 +347,22 @@ class LightGBMBottomStrategy(BaseStrategy):
             logger.warning("[%s] 因子缓存加载失败: %s", self.name, str(e)[:150])
 
     def _market_regime(self, trade_date_val) -> int:
-        """大盘 regime：CSI500 收盘 vs MA250 ±3% → 0熊/1震荡/2牛（与组合层同口径）"""
+        """大盘 regime：委托 shared.market_regime（单一来源）→ 0熊/1震荡/2牛。
+
+        2026-11-26 整改（REQ-20261126-regime-band-align）：删除此处自算 MA250 的
+        重复实现（与 `shared.market_regime.compute_regime` 是同一段数学写了两遍），
+        改为直接委托；band 兜底由 `0.01` 修正为 `REGIME_GATE_BAND`（0.03），
+        与 `DEFAULT_PARAMS["regime_gate_band"]` 保持一致。
+        """
         if not self.use_market_gate:
             return 1
-        if hasattr(trade_date_val, 'strftime'): td_str = trade_date_val.strftime('%Y-%m-%d')
-        elif hasattr(trade_date_val, 'isoformat'): td_str = trade_date_val.isoformat()[:10]
-        else: td_str = str(trade_date_val)[:10]
         cached = self._csi500_cache
         if not cached:
             return 1
-        closes = [c for d, c in cached if d <= td_str]
-        if len(closes) < 250:
-            return 1
-        ma250 = sum(closes[-250:]) / 250.0
-        close = closes[-1]
-        band = float(self.parameters.get("regime_gate_band", 0.01))
-        if close < ma250 * (1 - band):
-            return 0
-        elif close > ma250 * (1 + band):
-            return 2
-        return 1
+        closes = dict(cached)
+        band = float(self.parameters.get("regime_gate_band", REGIME_GATE_BAND))
+        return compute_regime(closes, trade_date_val, band)
+
     def _get_factor_value(self, ts_code: str, trade_date_val, factor_code: str) -> Optional[float]:
         cache = self._factor_cache.get(ts_code, {})
         if not cache: return None
