@@ -5,8 +5,14 @@
   "status": "DONE",
   "created": "2026-11-27",
   "updated": "2026-11-27",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "d4c11aa"
+  ],
+  "scope": [
+    "quant_server/modules/data/services/research_service.py",
+    "quant_server/tests/modules/test_data/test_factor_metadata_fail_visible.py",
+    "docs/09-交付记录/REQ-20261127-t42-factor-meta-fail-visible/"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-27 04:49",
