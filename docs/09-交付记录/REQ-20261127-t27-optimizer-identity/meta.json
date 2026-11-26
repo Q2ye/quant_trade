@@ -5,8 +5,14 @@
   "status": "DONE",
   "created": "2026-11-27",
   "updated": "2026-11-27",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "3648935"
+  ],
+  "scope": [
+    "quant_server/modules/backtest/engines/optimization_engine.py",
+    "quant_server/tests/modules/test_backtest/test_optimization_identity.py",
+    "docs/09-交付记录/REQ-20261127-t27-optimizer-identity/"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-27 02:21",
