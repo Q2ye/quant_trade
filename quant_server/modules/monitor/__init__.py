@@ -103,8 +103,15 @@ async def initialize(
             except Exception as e2:
                 logger.error(f"RiskMonitorEngine 启动失败: {e2}")
 
-        # 3. 业务监控引擎
+        # 3. 业务监控引擎（T2-6：策略健康巡检需要 DB 会话，与 AlertEngine 同源注入）
         try:
+            try:
+                from shared.database.session.session_manager import get_session_manager
+                _biz_sm = get_session_manager()
+                _biz_session_factory = _biz_sm.get_session if _biz_sm else None
+            except Exception:
+                _biz_session_factory = None
+
             biz_engine = BusinessMonitorEngine(
                 config={
                     "name": "business_monitor",
@@ -113,6 +120,7 @@ async def initialize(
                     ),
                 },
                 event_engine=event_engine,
+                db_session_factory=_biz_session_factory,
             )
             if main_engine and hasattr(main_engine, '_module_engines'):
                 main_engine._module_engines["business_monitor"] = biz_engine

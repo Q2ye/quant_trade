@@ -11,10 +11,12 @@
 - signals（信号频率）                → SignalRepository.get_by_time_range()
 """
 
+import json
 import logging
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
+from sqlalchemy import bindparam, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.database.repositories.account.asset.strategy_daily_performance_repo import (
@@ -26,8 +28,21 @@ from shared.database.repositories.strategy.management.strategy_repo import (
 from shared.database.repositories.strategy.signal.signal_repo import (
     SignalRepository,
 )
+from shared.database.repositories.types import RepositoryError
+
+from modules.monitor.services.strategy_degrade_rules import (
+    DECL_DESIGN_MDD,
+    DECL_DESIGN_VOL,
+    DECL_POSITION_LIMIT,
+    DECL_POSITION_PROFILE,
+    STATUS_WRITE_ACTIONS,
+    evaluate,
+)
 
 logger = logging.getLogger(__name__)
+
+#: 降级事件（由 monitor 引擎发布；名字沿用 `{module}.{domain}.{action}.{status}`）
+STRATEGY_DEGRADED_EVENT = "monitor.alert.strategy.degraded"
 
 
 class StrategyHealthService:
@@ -38,9 +53,20 @@ class StrategyHealthService:
 		"""检查所有运行中策略的健康状态。"""
 		strategy_repo = StrategyRepository(session)
 		active = await strategy_repo.get_active_strategies()
+		declarations = await StrategyHealthService._load_declarations(
+			session, [str(getattr(s, "id", "")) for s in active]
+		)
 		results = []
 		for s in active:
-			results.append(await StrategyHealthService._analyze(s, session, months))
+			sid = str(getattr(s, "id", ""))
+			results.append(
+				StrategyHealthService._with_degrade(
+					await StrategyHealthService._analyze(s, session, months),
+					s,
+					months,
+					declarations=declarations.get(sid) or {},
+				)
+			)
 		return results
 
 	@staticmethod
@@ -55,7 +81,187 @@ class StrategyHealthService:
 		if strategy is None:
 			return {"strategy_id": strategy_id, "name": "未知策略", "status": "not_found",
 			        "alerts": ["策略不存在"], "metrics": {}}
-		return await StrategyHealthService._analyze(strategy, session, months)
+		# M-1（2026-11-27 复审）：单策略路径也必须读 `strategy_parameters`，
+		# 否则声明类规则恒 skipped，与批量巡检结论不一致。
+		declarations = await StrategyHealthService._load_declarations(
+			session, [str(strategy_id)]
+		)
+		return StrategyHealthService._with_degrade(
+			await StrategyHealthService._analyze(strategy, session, months),
+			strategy,
+			months,
+			declarations=declarations.get(str(strategy_id)) or {},
+		)
+
+	@staticmethod
+	async def _load_declarations(
+			session: AsyncSession, strategy_ids: List[str]
+	) -> Dict[str, Dict[str, Any]]:
+		"""批量读取策略声明值（`strategy_parameters` 表）。
+
+		为什么必须查这张表：`strategies` 表**没有** `parameters` 列
+		（2026-11-27 核实：information_schema 计数 0、ORM `Strategy` 无该属性），
+		声明值真实载体是 `strategy_parameters`（`param_name` / `param_value` JSONB），
+		与 T2-5 的 `target_capital` 同一张表。
+
+		只取本规则用到的四个键；`param_value` 可能是 JSON 文本（不同方言/driver 差异），
+		统一尝试 `json.loads` 还原，失败则保留原值交给 `_number` 处理。
+		"""
+		if not strategy_ids:
+			return {}
+		names = [
+			DECL_DESIGN_MDD,
+			DECL_DESIGN_VOL,
+			DECL_POSITION_LIMIT,
+			DECL_POSITION_PROFILE,
+		]
+		stmt = (
+			text(
+				"SELECT strategy_id, param_name, param_value "
+				"FROM strategy_parameters "
+				"WHERE strategy_id IN :ids AND param_name IN :names"
+			)
+			.bindparams(
+				bindparam("ids", expanding=True),
+				bindparam("names", expanding=True),
+			)
+		)
+		try:
+			rows = (await session.execute(stmt, {"ids": strategy_ids, "names": names})).all()
+		except Exception as exc:  # noqa: BLE001 - 读声明失败不应打断体检
+			logger.warning("读取策略声明值失败（降级规则将只按既有告警判定）: %s", exc)
+			return {}
+		out: Dict[str, Dict[str, Any]] = {}
+		for row in rows:
+			sid = str(row[0])
+			name = str(row[1])
+			value = row[2]
+			if isinstance(value, str):
+				try:
+					value = json.loads(value)
+				except (TypeError, ValueError):
+					pass
+			out.setdefault(sid, {})[name] = value
+		return out
+
+	@staticmethod
+	def _with_degrade(
+			result: Dict[str, Any],
+			strategy,
+			months: int = 3,
+			declarations: Optional[Dict[str, Any]] = None,
+	) -> Dict[str, Any]:
+		"""附上降级动作（T2-6）：把体检结论翻译成「该做什么」。
+
+		``declarations`` 必须由调用方从 `strategy_parameters` 读出（见
+		`_load_declarations`）——`strategies` 表没有 `parameters` 列，任何
+		`getattr(strategy, "parameters")` 都是虚构载体（B2，2026-11-27 评审）。
+		缺失即未声明，规则进 skipped。
+		返回值结构：``result["degrade"] = {"status", "actions", "rules", "skipped"}``。
+		"""
+		if not isinstance(declarations, dict):
+			declarations = {}
+		strategy_type = getattr(strategy, "strategy_type", None)
+		strategy_type = getattr(strategy_type, "value", strategy_type)
+		result["degrade"] = evaluate(
+			result,
+			declarations,
+			strategy_type=strategy_type,
+			months=months,
+		)
+		return result
+
+	@staticmethod
+	async def apply_degrade(
+			session: AsyncSession,
+			results: List[Dict[str, Any]],
+			repository: Optional[StrategyRepository] = None,
+	) -> Dict[str, Any]:
+		"""执行降级动作（T2-6）：把 ``paused`` 写进 `strategies.status`，并产出告警。
+
+		只对「需要写库」的动作生效（`degrade_to_s1` / `pause_new_positions` / `pause`）；
+		``alert_only`` 只产告警、不动状态。⚠️ 仓库层当前**不做状态比对**（已 `paused`
+		的策略仍返回 ``updated=True``），因巡检只取 `status='running'` 故暂不可达；
+		状态比对登记 T2-6.1。DB 级写库失败会回滚整事务，此时整批中止并返回
+		``failed=True``（不报 degraded、不发暂停事件）。
+
+		Returns:
+		    ``{"degraded": [...], "alerts": [...], "skipped": [...]}``
+		"""
+		repo = repository or StrategyRepository(session)
+		degraded: List[Dict[str, Any]] = []
+		alerts: List[Dict[str, Any]] = []
+		skipped: List[Dict[str, Any]] = []
+
+		for result in results or []:
+			grade = result.get("degrade") or {}
+			rules = [r for r in (grade.get("rules") or []) if r.get("action") in STATUS_WRITE_ACTIONS]
+			if not rules:
+				continue
+
+			strategy_id = str(result.get("strategy_id") or "")
+			if not strategy_id:
+				skipped.append({"strategy_id": "", "reason": "缺少 strategy_id"})
+				continue
+
+			actions = [r["action"] for r in rules]
+			# 逐策略隔离：一个实例失败（策略被并发删除等）不能拖垮整轮。
+			# ⚠️ 但 DB 级失败（`RepositoryError`）已被 `BaseRepository.update` 内部
+			#    `await session.rollback()` 回滚**整个事务**——此时先前成功的写已失效，
+			#    必须中止整批并返回 ``failed=True``，绝不能把已回滚的策略报成 degraded
+			#    去发 `strategy.paused`（2026-11-27 第三轮评审 P2）。
+			try:
+				updated = await repo.update_strategy_status(strategy_id, "paused")
+			except RepositoryError as exc:
+				logger.error(
+					"策略降级写库失败（事务已回滚，中止本轮整批） strategy=%s: %s",
+					strategy_id, exc,
+				)
+				skipped.append(
+					{"strategy_id": strategy_id, "reason": "状态更新异常（已中止整批）：{}".format(exc)}
+				)
+				return {
+					"degraded": [],
+					"alerts": [],
+					"skipped": skipped,
+					"failed": True,
+				}
+			except Exception as exc:  # noqa: BLE001 - 非 DB 异常：只记录，继续下一个
+				logger.error("策略降级写库失败 strategy=%s: %s", strategy_id, exc)
+				skipped.append(
+					{"strategy_id": strategy_id, "reason": "状态更新异常：{}".format(exc)}
+				)
+				continue
+			if not updated:
+				skipped.append(
+					{"strategy_id": strategy_id, "reason": "状态未更新（策略不存在或状态无需变更）"}
+				)
+				continue
+
+			degraded.append(
+				{
+					"strategy_id": strategy_id,
+					"name": result.get("name"),
+					"actions": actions,
+					"reasons": [r.get("message") for r in rules],
+					"status_updated": True,
+				}
+			)
+			for rule in rules:
+				alerts.append(
+					{
+						"strategy_id": strategy_id,
+						"name": result.get("name"),
+						"code": rule.get("code"),
+						"level": rule.get("level"),
+						"action": rule.get("action"),
+						"title": "策略触及失效阈值：{}".format(rule.get("code")),
+						"message": rule.get("message"),
+						"event_type": STRATEGY_DEGRADED_EVENT,
+					}
+				)
+
+		return {"degraded": degraded, "alerts": alerts, "skipped": skipped}
 
 	@staticmethod
 	def _clean_ghost(records) -> list:
@@ -99,7 +305,9 @@ class StrategyHealthService:
 			"recent_days": len(recent),
 			"history_days": len(history),
 			"recent_return": 0.0,
-			"recent_mdd": 0.0,
+			# 初值必须是 None：缺绩效数据时 `_number(None)` 为 None，
+			# 规则会走 skipped（"近段无回撤数据"），而不是被当成 0% 回撤"判过"。
+			"recent_mdd": None,
 			"hist_avg_return": None,
 			"hist_max_mdd": None,
 			"recent_signal_count": 0,
@@ -142,7 +350,12 @@ class StrategyHealthService:
 		end_cr = float(recent_sorted[-1].total_return or 0)
 		metrics["recent_return"] = round((end_cr - start_cr) / (1 + start_cr) if (1 + start_cr) != 0 else 0.0, 6)
 		# 回撤统一为「正值深度」口径（兼容旧正值写入与新负值口径写入，abs 取最深）
-		metrics["recent_mdd"] = round(max(abs(float(p.max_drawdown or 0)) for p in recent), 6)
+		# ⚠️ `max_drawdown` 全为 NULL 时必须保持 None：否则「缺数据」会被折成 0.0，
+		#    让「回撤越界」规则静默通过（2026-11-27 第三轮评审 P1）。
+		_recent_mdds = [abs(float(p.max_drawdown)) for p in recent
+		                if getattr(p, "max_drawdown", None) is not None]
+		if _recent_mdds:
+			metrics["recent_mdd"] = round(max(_recent_mdds), 6)
 		# 年化波动率：取**最近一日**的滚动窗口值（每个交易日由绩效服务重算，
 		# 见 `performance_service.calculate_daily_performance`），代表"当前波动水平"。
 		# ⚠️ 字段是**年化**（已 ×√252）；历史遗留的 `volatility`（回测结果里）是日频，勿混。
@@ -187,7 +400,8 @@ class StrategyHealthService:
 
 		# ==================== 判定（基建设计 §3.3） ====================
 		# ---- 停用级（stop） ----
-		if metrics["recent_mdd"] > 0.30:
+		# `recent_mdd` 可能是 None（绩效里 max_drawdown 全空）——此时不判、交给降级规则记 skipped
+		if metrics.get("recent_mdd") is not None and metrics["recent_mdd"] > 0.30:
 			# 创新高判定：近段 MDD 是否超过历史最大
 			if metrics["hist_max_mdd"] is None or metrics["recent_mdd"] > metrics["hist_max_mdd"]:
 				alerts.append("最大回撤创新高且 > 30%")
@@ -234,7 +448,9 @@ class StrategyHealthService:
 					status = "warning"
 
 			# 近 N 月 MDD > 历史 MDD 的 80%
-			if metrics["hist_max_mdd"] and metrics["hist_max_mdd"] > 0 and metrics["recent_mdd"] > metrics["hist_max_mdd"] * 0.8:
+			if metrics["hist_max_mdd"] and metrics["hist_max_mdd"] > 0 and \
+			   metrics.get("recent_mdd") is not None and \
+			   metrics["recent_mdd"] > metrics["hist_max_mdd"] * 0.8:
 				alerts.append("近 {} 个月最大回撤超历史 80%".format(months))
 				status = "warning"
 
