@@ -5,8 +5,14 @@
   "status": "DONE",
   "created": "2026-11-26",
   "updated": "2026-11-26",
-  "commits": [],
-  "scope": [],
+  "commits": ["7adea1d"],
+  "scope": [
+    "quant_server/shared/database/repositories/strategy/management/strategy_version_repo.py",
+    "quant_server/modules/strategy/services/strategy_service.py",
+    "quant_server/modules/backtest/services/backtest_service.py",
+    "quant_server/tests/shared/test_database/test_strategy_version_binding.py",
+    "docs/09-交付记录/REQ-20261126-strategy-version-binding/"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-26 23:04",
@@ -28,5 +34,9 @@
       "at": "2026-11-26 23:14",
       "note": "用户 m01561 授权完整权限、代批；独立评审裁定有条件通过，必改项已完成并复核全绿"
     }
-  }
+  },
+  "notes": [
+    "实际改动含评审处置 T7（执行期复用快照参数）/T8（去 updated_at、补 id DESC）/T9（补 2 例单测），均在 03 声明的同一批文件内。",
+    "已知限制见 02「已知限制」：并发快照可能撞唯一键（ERROR 留痕 + 回退，不阻断）；参数落库失败回滚会连带撤销任务（既有缺陷 F7）。"
+  ]
 }
