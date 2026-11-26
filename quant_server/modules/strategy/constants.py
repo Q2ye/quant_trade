@@ -289,6 +289,8 @@ class ErrorCode:
     LIVE_PRODUCTION_ONLY = 1012
     # dev 环境禁止修改/删除生产在跑实例（REQ-20261122-share-strategy-config W1）
     DEV_PROD_READONLY = 1013
+    # 实盘准入门未通过（REQ-20261126-admission-gate / 17 号 §1-2）
+    ADMISSION_NOT_READY = 1014
 
 
 # ==================== 事件类型 ====================

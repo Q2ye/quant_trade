@@ -13,6 +13,10 @@ from typing import Dict, List, Any, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from modules.strategy.services.strategy_service import StrategyService
+from modules.strategy.services.admission_gate import (
+    admission_outcome,
+    check_admission,
+)
 from modules.strategy.constants import (
     StrategyLifecycleStatus,
     RunMode,
@@ -71,6 +75,7 @@ class ExecutionService:
             run_mode: RunMode = RunMode.LIVE,
             execution_mode: ExecutionMode = ExecutionMode.SEMI_AUTO,
             account_id: Optional[str] = None,
+            force_admission: bool = False,
     ) -> Dict[str, Any]:
         """
         启动策略
@@ -88,6 +93,8 @@ class ExecutionService:
             run_mode: 运行模式
             execution_mode: 执行模式（半自动/全自动）
             account_id: 绑定的交易账户ID（实盘必选）
+            force_admission: 实盘准入二次确认（ADMISSION_ENFORCEMENT=enforce 时
+                仍允许启动，但会在日志与返回体中留下告警）
 
         Returns:
             启动结果
@@ -137,6 +144,54 @@ class ExecutionService:
                     "error": "live 策略仅允许在 production 环境启动",
                     "error_code": ErrorCode.LIVE_PRODUCTION_ONLY,
                 }
+
+            # 2026-11-26（T2-2）：实盘准入门——结构校验 06 标准 §四 的申报与
+            # ①层 B1–B5 结论。默认 warn 只告警；ADMISSION_ENFORCEMENT=enforce
+            # 时拒绝未达标的 live 启动（除非调用方 force_admission=True 二次确认）。
+            admission_warnings: List[str] = []
+            if run_mode == RunMode.LIVE:
+                admission = check_admission(
+                    strategy_id, strategy_type=getattr(strategy, "strategy_type", None)
+                )
+                action, _warn = admission_outcome(
+                    admission, run_mode, force_admission
+                )
+                admission_warnings = _warn
+                if action == "block":
+                    _detail = "；".join(admission.errors[:5])
+                    logger.error(
+                        "实盘准入未通过，拒绝启动 %s：%s", strategy_id, _detail
+                    )
+                    return {
+                        "success": False,
+                        "error": f"策略未通过实盘准入：{_detail}",
+                        "error_code": ErrorCode.ADMISSION_NOT_READY,
+                        # 顶层字段供 service 层调用方；data 供 HTTP 层透出
+                        "admission_errors": admission.errors,
+                        "admission_record": str(admission.path),
+                        "data": {
+                            "error": f"策略未通过实盘准入：{_detail}",
+                            "error_code": ErrorCode.ADMISSION_NOT_READY,
+                            "admission_errors": admission.errors,
+                            "admission_record": str(admission.path),
+                        },
+                    }
+                if action == "warn":
+                    if force_admission:
+                        logger.error(
+                            "[ADMISSION-FORCED] 实盘准入未通过，按 force_admission "
+                            "强制放行 strategy=%s user=%s 详情：%s",
+                            strategy_id,
+                            user_id,
+                            "；".join(admission.errors[:5]),
+                        )
+                    else:
+                        logger.warning(
+                            "实盘准入未通过（warn 模式放行，切换 enforce 前须补齐记录）"
+                            "%s：%s",
+                            strategy_id,
+                            "；".join(admission.errors[:5]),
+                        )
 
             # 获取或设置初始资金（v6.13: 默认用 DB allocated_capital，而非硬编码 100 万。
             # 原 bug：实盘策略 allocated_capital=1万，但未传 capital 时默认 100 万 →
@@ -234,6 +289,7 @@ class ExecutionService:
                     "account_id": account_id,
                     "capital": capital,
                     "started_at": datetime.now().isoformat(),
+                    "admission_warnings": admission_warnings,
                 },
             }
         except Exception as e:
