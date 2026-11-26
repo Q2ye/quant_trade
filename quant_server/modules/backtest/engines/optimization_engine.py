@@ -10,7 +10,8 @@
 """
 import asyncio
 import logging
-from typing import Dict, List, Any, Optional
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -21,9 +22,13 @@ from modules.backtest.optimizers.bayesian_optimization import BayesianOptimizati
 from modules.backtest.optimizers.genetic_algorithm import GeneticAlgorithm
 from modules.backtest.optimizers.grid_search import GridSearch
 from modules.strategy.constants import StrategyType
+from sqlalchemy import text
 from modules.strategy.strategies.base.strategy_context import StrategyContext
 
 logger = logging.getLogger(__name__)
+
+# 年化收益上限：极短窗口+极高收益时 (1+r)**(365/days) 会溢出，截断避免整轮优化被吞成 -inf。
+_ANNUAL_RETURN_CAP = 1.0e4
 
 
 class OptimizationEngine(EngineBase):
@@ -157,7 +162,9 @@ class OptimizationEngine(EngineBase):
 		try:
 			if method not in self.optimizers:
 				raise ValueError(f"不支持的优化方法: {method}")
-
+			strategy_class, strategy_type_value = await self._resolve_strategy_class(
+				strategy_id
+			)
 			logger.info(f"开始优化策略 {strategy_id}，方法: {method}")
 
 			optimizer = self.optimizers[method]
@@ -168,6 +175,8 @@ class OptimizationEngine(EngineBase):
 				self._data_feed = DataFeedEngine(self.db)
 
 			# 提取策略元信息（从 parameters 中获取，外部传入）
+			# 先复制：避免 pop 修改调用方（API 直传 request.parameters）的 dict（评审 S3）
+			parameters = dict(parameters)
 			meta_keys = {'_ts_code', '_start_date', '_end_date', '_initial_capital',
 			             '_commission_rate', '_slippage'}
 			meta = {k: parameters.pop(k) for k in meta_keys if k in parameters}
@@ -192,51 +201,29 @@ class OptimizationEngine(EngineBase):
 				return {"best_parameters": {}, "best_score": -float('inf'),
 				        "method": method, "strategy_id": strategy_id}
 
-			# 定义目标函数
+			# 每 trial 指标（键=参数组合；并发写入安全，事件循环内键不重复）
+			_trial_metrics: Dict[frozenset, Dict[str, float]] = {}
+
 			async def objective(**params):
 				"""目标函数：使用给定参数执行回测，返回优化指标"""
 				try:
-					strategy_obj = self.backtest_engine._strategy_instances.get(strategy_id)
-					if strategy_obj is None:
-						# 修复 2026-08（A29）：backtest_engine 内部注册表恒空，
-						# 导致 objective 恒返回 -inf。改为从全局 StrategyRegistry 获取策略类。
-						from modules.strategy.engines.strategy_registry import StrategyRegistry
-						_reg = StrategyRegistry()
-						if _reg.is_empty():
-							_reg.auto_discover()
-						strategy_class = None
-						for _t in _reg.get_registered_types():
-							_cls = _reg.get_first(_t)
-							if _cls is not None:
-								strategy_class = _cls
-								break
-						if strategy_class is None:
-							return -float('inf')
-						strategy_obj = strategy_class(
-							name="optimization",
-							strategy_type=getattr(strategy_class, 'strategy_type', StrategyType.CUSTOM),
-							parameters=params,
-						)
+					# 每个 trial 独立策略实例：并发 trial 不能共享参数（见 01 问题 2）
+					strategy_obj = strategy_class(
+						name="optimization",
+						strategy_type=strategy_type_value,
+						parameters=dict(params),
+					)
 
-					# 应用参数到策略对象
-					if hasattr(strategy_obj, 'parameters'):
-						strategy_obj.parameters.update(params)
+					# 每个 trial 独立 Broker：并发 trial 不能共享撮合器/资金曲线（见 01 问题 3）
+					from modules.backtest.engines.backtest_broker import (
+						BacktestBroker, BacktestBrokerConfig,
+					)
 
-					self.backtest_engine._strategy_instances[strategy_id] = strategy_obj
-
-					# 通过 Broker + 模拟循环执行回测
-					bkr = self.backtest_engine.broker
-					if bkr is None:
-						from modules.backtest.engines.backtest_broker import (
-							BacktestBroker, BacktestBrokerConfig,
-						)
-						bkr_config = BacktestBrokerConfig(
-							initial_capital=initial_capital,
-							commission_rate=commission_rate,
-							slippage=slippage,
-						)
-						bkr = BacktestBroker(config=bkr_config)
-
+					bkr = BacktestBroker(config=BacktestBrokerConfig(
+						initial_capital=initial_capital,
+						commission_rate=commission_rate,
+						slippage=slippage,
+					))
 					bkr.reset(initial_capital)
 
 					# 逐日迭代
@@ -285,35 +272,14 @@ class OptimizationEngine(EngineBase):
 
 						bkr.mark_to_market(bar_dict)
 
-					# 计算绩效
+					# 计算绩效（口径统一在 _score_equity 内，见 01 问题 4）
 					equity_df = bkr.get_equity_curve()
 					if equity_df.empty:
 						return -float('inf')
 
-					final = equity_df['total_assets'].iloc[-1]
-					total_return = (final - initial_capital) / initial_capital
-
-					# 年化收益
-					if len(equity_df) >= 2:
-						days = max(
-							(equity_df['trade_date'].iloc[-1] - equity_df['trade_date'].iloc[0]).days,
-							1,
-						)
-						annual_return = (1 + total_return) ** (365 / days) - 1
-					else:
-						annual_return = total_return
-
-					# 夏普比率
-					daily_returns = equity_df['cumulative_return'].diff().dropna()
-					if len(daily_returns) > 1:
-						vol = float(daily_returns.std())
-						sharpe = float(daily_returns.mean() / vol * np.sqrt(252)) if vol > 0 else 0.0
-					else:
-						sharpe = 0.0
-
-					# 综合得分：夏普比率为主，兼顾年化收益
-					score = sharpe + annual_return * 0.5
-					return float(score)
+					metrics = self._score_equity(equity_df, initial_capital)
+					_trial_metrics[frozenset(params.items())] = metrics
+					return metrics["score"]
 
 				except Exception as exc:
 					logger.debug(f"目标函数执行失败: {exc}")
@@ -325,11 +291,21 @@ class OptimizationEngine(EngineBase):
 				parameters=parameters
 			)
 
+			best_metrics = _trial_metrics.get(
+				frozenset((best_params or {}).items()), {}
+			)
+
 			result = {
 				"best_parameters": best_params,
 				"best_score": best_score,
 				"method": method,
-				"strategy_id": strategy_id
+				"strategy_id": strategy_id,
+				"strategy_class": strategy_class.__name__,
+				"strategy_type": strategy_type_value.value,
+				"sample_days": int(best_metrics.get("days", 0)),
+				"total_return": float(best_metrics.get("total_return", 0.0)),
+				"annual_return": float(best_metrics.get("annual_return", 0.0)),
+				"sharpe": float(best_metrics.get("sharpe", 0.0)),
 			}
 
 			self.results[strategy_id] = result
@@ -344,6 +320,123 @@ class OptimizationEngine(EngineBase):
 		except Exception as e:
 			logger.error(f"参数优化失败: {str(e)}", exc_info=True)
 			raise
+
+	async def _resolve_strategy_class(self, strategy_id: str) -> Tuple[type, StrategyType]:
+		"""按 strategy_id 解析唯一策略类（T2-7）。
+
+		读 `strategies.strategy_type`，再从 StrategyRegistry 取该类型的唯一注册类。
+		任何不确定都显式失败——历史实现"遍历所有类型取第一个"，会优化错策略。
+
+		Raises:
+			ValueError: 无 db 会话 / 策略不存在 / 类型非法 / 该类型 0 个或 >1 个注册类。
+		"""
+		if self.db is None:
+			raise ValueError("优化器缺少数据库会话，无法按 strategy_id 定位策略类")
+		row = (await self.db.execute(
+			text("SELECT strategy_type, code FROM strategies WHERE id = :sid"),
+			{"sid": strategy_id},
+		)).first()
+		if row is None:
+			raise ValueError(f"策略不存在: {strategy_id}")
+		raw_type, raw_code = row[0], (row[1] if len(row) > 1 else None)
+		if isinstance(raw_type, StrategyType):
+			wanted = raw_type
+		else:
+			try:
+				wanted = StrategyType(str(raw_type).strip().lower())
+			except ValueError as exc:
+				raise ValueError(
+					f"策略 {strategy_id} 的 strategy_type 非法: {raw_type!r}"
+				) from exc
+
+		from modules.strategy.engines.strategy_registry import StrategyRegistry
+
+		registry = StrategyRegistry()
+		if registry.is_empty():
+			registry.auto_discover()
+		candidates = registry.get(wanted)
+
+		# 声明名：从该策略自己的代码里取 `class Xxx(...)` 的类名（与"正在跑的那份代码"同源，
+		# 只读正则、不 exec）。同类型注册多个类时用它消歧；类型下无注册类时用它反查。
+		declared = self._declared_class_names(raw_code)
+		if declared:
+			matched = [c for c in candidates if c.__name__ in declared]
+			if len(matched) == 1:
+				return matched[0], wanted
+
+		if not candidates:
+			raise ValueError(
+				f"策略 {strategy_id} 的类型 {wanted.value} 没有已注册的策略类"
+			)
+		if len(candidates) > 1:
+			names = ", ".join(c.__name__ for c in candidates)
+			raise ValueError(
+				f"策略 {strategy_id} 的类型 {wanted.value} 注册了多个策略类（{names}），"
+				f"且代码中的类名（{sorted(declared) or '未识别'}）无法唯一匹配；"
+				"请检查 strategies.code 是否为该策略的真实代码"
+			)
+		return candidates[0], wanted
+
+	@staticmethod
+	def _declared_class_names(code: Any) -> set:
+		"""从策略代码里取 `class Xxx(...)` 的类名集合（只读，不执行代码）。
+
+		用于同类型多类时消歧：优化器必须优化"该 strategy_id 的代码所定义的那个类"。
+		"""
+		if not isinstance(code, str) or not code:
+			return set()
+		return set(re.findall(r"^class\s+([A-Za-z_]\w*)\s*\(", code, flags=re.MULTILINE))
+
+	@staticmethod
+	def _score_equity(
+		equity_df: pd.DataFrame, initial_capital: float
+	) -> Dict[str, float]:
+		"""由资金曲线统一算绩效（T2-7）。
+
+		口径：日收益率 = total_assets.pct_change()；年化 = (1+total_return)**(365/days)-1；
+		夏普 = mean/std*sqrt(252)；score = sharpe + annual_return*0.5（两个分量同源）。
+		"""
+		final = float(equity_df["total_assets"].iloc[-1])
+		total_return = (
+			(final - initial_capital) / initial_capital if initial_capital else 0.0
+		)
+		if len(equity_df) >= 2:
+			days = max(
+				(equity_df["trade_date"].iloc[-1] - equity_df["trade_date"].iloc[0]).days,
+				1,
+			)
+		else:
+			days = 1
+		base = 1.0 + total_return
+		if base > 0:
+			try:
+				annual_return = base ** (365 / days) - 1
+			except OverflowError:
+				# 极短窗口 + 极高收益时 (1+r)**(365/days) 会溢出；截断并留痕，
+				# 不让单个 trial 的异常把整轮优化静默变成 -inf（评审 S1）。
+				logger.warning(
+					"年化收益溢出（total_return=%s, days=%s），按上限 %s 截断",
+					total_return, days, _ANNUAL_RETURN_CAP,
+				)
+				annual_return = _ANNUAL_RETURN_CAP
+			annual_return = float(min(annual_return, _ANNUAL_RETURN_CAP))
+		else:
+			annual_return = -1.0
+		daily_returns = equity_df["total_assets"].pct_change().dropna()
+		if len(daily_returns) > 1:
+			vol = float(daily_returns.std())
+			sharpe = (
+				float(daily_returns.mean() / vol * np.sqrt(252)) if vol > 0 else 0.0
+			)
+		else:
+			sharpe = 0.0
+		return {
+			"total_return": float(total_return),
+			"annual_return": float(annual_return),
+			"sharpe": float(sharpe),
+			"days": int(days),
+			"score": float(sharpe + annual_return * 0.5),
+		}
 
 	def get_optimization_result (self, strategy_id: str) -> Optional[Dict[str, Any]]:
 		"""
