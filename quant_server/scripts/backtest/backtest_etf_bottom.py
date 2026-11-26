@@ -5,6 +5,12 @@ LightGBM ETF 底部策略 — 快速信号级回测
 加载训练好的模型 → 在测试集上生成信号 → 模拟持仓退出 → 计算绩效
 
 执行: cd quant_server && .venv/Scripts/python.exe scripts/backtest/backtest_etf_bottom.py
+
+⚠️ 本脚本是**独立重实现**（自带撮合/止损），不 import `LightGBMBottomStrategy`
+   （自检：`grep -cE "import.*Strategy|from modules.strategy.strategies" 本文件` = 0）。
+   ⇒ **改 `modules/strategy/strategies/etf/bottom_strategy.py` 后跑本脚本，验证不到策略代码。**
+   ⇒ 策略回归请用 pytest：`tests/modules/test_strategy/test_bottom_strategy_p1_fixes.py`
+      （T7-1 / 17 号 §9-5 已确认此口径）
 """
 import asyncio, logging, math, sys
 from datetime import date, datetime, timedelta

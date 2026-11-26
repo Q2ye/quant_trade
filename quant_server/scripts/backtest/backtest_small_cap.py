@@ -17,6 +17,11 @@
 对比:
   SMALL_CAP_SKIP=10 优化版（剔除最小 10 只）
   SMALL_CAP_SKIP=0  等权版（基线，对应项目微盘 +31%/5yr ≈ 5.5%）
+
+⚠️ 本脚本是**独立重实现**（自带撮合/止损，如 `STOP_LOSS = -0.09` 是脚本常量），
+   不 import `MicrocapStrategy`（自检：grep 策略类 import 计数 = 0）。
+   ⇒ **改 `modules/strategy/strategies/microcap/microcap_strategy.py` 后跑本脚本，验证不到策略代码。**
+   ⇒ 策略回归请用 pytest：`tests/modules/test_strategy/test_microcap_strategy.py`（T7-1）。
 """
 import asyncio
 import logging
