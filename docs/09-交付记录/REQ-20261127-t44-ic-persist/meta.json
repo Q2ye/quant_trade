@@ -5,8 +5,17 @@
   "status": "DONE",
   "created": "2026-11-27",
   "updated": "2026-11-27",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "6cae248"
+  ],
+  "scope": [
+    "quant_server/shared/database/repositories/operation/task/factor_research_repo.py",
+    "quant_server/modules/data/services/research_service.py",
+    "quant_server/scripts/data/backfill_factor_research_ic.py",
+    "quant_server/tests/modules/test_data/test_research_result_ic_persist.py",
+    "quant_server/tests/scripts/test_backfill_factor_research_ic.py",
+    "docs/09-交付记录/REQ-20261127-t44-ic-persist/"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-27 05:33",
