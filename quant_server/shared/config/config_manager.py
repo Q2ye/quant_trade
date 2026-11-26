@@ -17,6 +17,63 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
+# T3-2（17 号 §6-1）：数据库口令弱口令清单。
+# 只用于"构造期告警"，不做拦截——本清单与 `shared/security/password.py` 的用户口令黑名单
+# 用途不同（这里是服务自身连库口令），故本地维护，避免 shared/config → shared/security → core
+# 的额外导入面。
+# ---------------------------------------------------------------------------
+_WEAK_DB_PASSWORDS: frozenset = frozenset({
+	"123456", "12345678", "123456789", "1234567890", "1234567",
+	"password", "password1", "admin", "root", "qwerty", "letmein", "welcome",
+})
+
+# 主库口令来源（含旧名 DB_DEV_PASSWORD：`resolve_database_env` 的兼容回退会用它）。
+# 不包含 DB_RO_PASSWORD —— 只读库配了口令不代表主库配了口令。
+_DB_PASSWORD_SOURCES: tuple = (
+	"DB_PASSWORD", "DEV_DB_PASSWORD", "PROD_DB_PASSWORD", "DB_DEV_PASSWORD",
+)
+# 只读库口令来源（DB_RO_*）
+_RO_PASSWORD_SOURCES: tuple = ("DB_RO_PASSWORD",)
+
+#: 进程内已告警过的 (label, 口令)，避免 pydantic 两阶段校验重复刷同一条
+_STRENGTH_WARNED: set = set()
+
+
+def _weak_password_reason (password: str) -> Optional[str]:
+	"""返回"强度不足"的原因；口令达标或为空时返回 None（只告警，不做拦截）。"""
+	password = (password or "").strip()
+	if not password:
+		return None
+	if password.lower() in _WEAK_DB_PASSWORDS:
+		return "常见弱口令"
+	if len(password) < 8:
+		return "过短"
+	return None
+
+
+def _warn_password_strength (password: str, label: str = "数据库口令") -> None:
+	"""口令偏弱时打 WARNING（不抛异常、不改字段）。
+
+	pydantic-settings 2.x 在构造单例时可能分两阶段调用 validator，同一条口令会走到这里两次；
+	按 (label, 口令) 进程内去重，保证"只告警一次"。
+	"""
+	reason = _weak_password_reason(password)
+	if reason is None:
+		return
+	password = (password or "").strip()
+	key = (label, password)
+	if key in _STRENGTH_WARNED:
+		return
+	_STRENGTH_WARNED.add(key)
+	logger.warning(
+		"%s强度不足（长度 %d，%s）→ 建议改为 ≥12 位的随机串；"
+		"口令只应从 .env / 环境变量注入，不要写进代码或配置模板",
+		label,
+		len(password),
+		reason,
+	)
+
+# ---------------------------------------------------------------------------
 # v2.1 修复（2026-07-17 mock 数据污染事故）：
 # 本模块多处 validator 用 os.getenv 读取 DEV_*/PROD_* 配置，但 .env 文件
 # 只被 pydantic-settings 读入模型字段、不会进入进程环境变量 —— 若启动器
@@ -51,13 +108,20 @@ class DatabaseType(str, Enum):
 
 
 class DatabaseSettings(BaseSettings):
-	"""数据库配置"""
+	"""数据库配置
+
+	⚠️ 口令来源只允许 `.env` / 环境变量（`DEV_DB_PASSWORD` / `PROD_DB_PASSWORD` / `DB_PASSWORD`）。
+	2026-11-27（T3-2 / 17 号 §6-1）：`PASSWORD` 原默认值为明文弱口令 `"123456"`，` .env` 缺失或
+	环境前缀键未配时会**静默**用弱口令连库，把"口令没配"伪装成"口令配了"。现默认改为空串，
+	并在构造期对"未配置 / 强度不足"输出 WARNING（只告警不拦截；硬失败会让现网重启起不来，
+	登记在 T3-2.1：口令轮换完成后再启用 fail-closed）。
+	"""
 
 	TYPE: DatabaseType = DatabaseType.POSTGRESQL
 	HOST: str = "localhost"
 	PORT: int = 5432
 	USER: str = "postgres"
-	PASSWORD: str = "123456"
+	PASSWORD: str = ""
 	NAME: str = "quant_signals"
 
 	# 连接池配置
@@ -75,6 +139,32 @@ class DatabaseSettings(BaseSettings):
 		case_sensitive=False,
 		extra="ignore"
 	)
+
+	@model_validator(mode="after")
+	def _warn_password_presence (self) -> "DatabaseSettings":
+		"""口令缺失/过弱时告警（只打日志，不改字段、不抛异常）。"""
+		password = (self.PASSWORD or "").strip()
+		if not password:
+			# 只有"本类对应的任何口令源都不存在"才告警：`scripts/_db_env.py` 等先构造默认对象、
+			# 再按 DEV_/PROD_ 前缀覆盖，此时环境里其实有口令 → 不应误报。
+			# 源名单按类分（主库 / 只读库），避免"只配了 RO 口令"被当成主库也配了。
+			sources = self._password_sources()
+			if not any(os.getenv(key) for key in sources):
+				logger.warning(
+					"数据库口令未配置（%s 均为空）→ 连接会因缺少口令失败；"
+					"口令只应从 .env / 环境变量注入",
+					" / ".join(sources),
+				)
+			return self
+
+		if password.lower() in _WEAK_DB_PASSWORDS or len(password) < 8:
+			_warn_password_strength(password)
+		return self
+
+	@classmethod
+	def _password_sources (cls) -> tuple:
+		"""本类对应的环境变量口令源（子类可覆写，如只读库）。"""
+		return _DB_PASSWORD_SOURCES
 
 	@property
 	def url (self) -> str:
@@ -113,6 +203,11 @@ class ReadOnlyDatabaseSettings(DatabaseSettings):
 		case_sensitive=False,
 		extra="ignore"
 	)
+
+	@classmethod
+	def _password_sources (cls) -> tuple:
+		"""只读库只认 `DB_RO_PASSWORD`（不因主库配了口令而放过）。"""
+		return _RO_PASSWORD_SOURCES
 
 
 def resolve_database_env (
@@ -579,6 +674,12 @@ class ConfigSettings(BaseSettings):
 		values, missing = resolve_database_env(env, base)
 		for key, value in values.items():
 			setattr(self.DATABASE, key, value)
+
+		# 2026-11-27（T3-2）：`setattr` 不会触发 pydantic validator，而真实启动路径下的口令
+		# 恰恰来自 `DEV_DB_PASSWORD` / `PROD_DB_PASSWORD`（构造期 `env_prefix="DB_"` 读不到），
+		# 因此这里必须**按解析后的最终口令**再判一次，否则"口令偏弱"在真实启动时永远静默。
+		# 重复告警由 `_warn_password_strength` 的 (label, 口令) 去重兜住。
+		_warn_password_strength(self.DATABASE.PASSWORD)
 
 		if env == "development":
 			logger.info(f"使用开发环境数据库配置: {self.DATABASE.NAME}")
