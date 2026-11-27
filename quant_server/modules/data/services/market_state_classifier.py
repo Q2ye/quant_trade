@@ -5,6 +5,11 @@
 对每个交易日进行分类：BULL / NEUTRAL / BEAR，并计算辅助指标。
 结果写入 ``market_state_daily`` 表。
 
+⚠ 定位（17 号 §8-4，2026-11-27 T6-1 明确）：本模块产出的 ``market_state_daily.regime``
+**仅供展示（大盘状态雷达）与 ETF 因子输入**，**不参与**资金分配与策略择时；
+那两者统一走 ``shared.market_regime.compute_regime``（CSI500 vs MA250 ±3%）。
+两套口径可能给出不同结果，属于已知设计取舍；合并须先量化一致率（T6-1.4）。
+
 分类规则（基于沪深300 + 中证500）:
   BULL   ← close > MA20 > MA60 AND MA20_slope > 0
   BEAR   ← close < MA20 < MA60 AND MA20_slope < 0
