@@ -5,8 +5,14 @@
   "status": "DONE",
   "created": "2026-11-27",
   "updated": "2026-11-27",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "9d5a279"
+  ],
+  "scope": [
+    "quant_server/modules/strategy/services/training_service.py",
+    "quant_server/pyproject.toml",
+    "quant_server/tests/modules/test_strategy/test_training_imputation_pit.py"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-27 09:28",
