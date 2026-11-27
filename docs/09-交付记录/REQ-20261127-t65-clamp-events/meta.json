@@ -1,32 +1,47 @@
 {
-  "req": "REQ-20261127-t65-clamp-events",
-  "title": "8-8/8-9 权重钳制与组合事件",
-  "tier": "T2",
-  "status": "DONE",
-  "created": "2026-11-27",
-  "updated": "2026-11-27",
-  "commits": [],
-  "scope": [],
-  "approvals": {
-    "S1": {
-      "at": "2026-11-27 13:20",
-      "note": "用户 m01561 授权完整权限、代批"
-    },
-    "S2": {
-      "at": "2026-11-27 13:21",
-      "note": "用户 m01561 授权完整权限、代批"
-    },
-    "S3": {
-      "at": "2026-11-27 13:21",
-      "note": "用户 m01561 授权完整权限、代批"
-    },
-    "S4": {
-      "at": "2026-11-27 14:40",
-      "note": "用户 m01561 授权完整权限、代批"
-    },
-    "S5": {
-      "at": "2026-11-27 14:40",
-      "note": "用户 m01561 授权完整权限、代批"
-    }
-  }
+    "req":  "REQ-20261127-t65-clamp-events",
+    "title":  "8-8/8-9 权重钳制与组合事件",
+    "tier":  "T2",
+    "status":  "DONE",
+    "created":  "2026-11-27",
+    "updated":  "2026-11-27",
+    "commits":  [
+                    "c3194e8"
+                ],
+    "scope":  [
+                  "quant_server/modules/strategy/engines/composite_weights.py",
+                  "quant_server/modules/strategy/engines/capital_allocator.py",
+                  "quant_server/modules/strategy/events/portfolio_events.py",
+                  "quant_server/modules/strategy/events/__init__.py",
+                  "quant_server/modules/strategy/services/composite_service.py",
+                  "quant_server/modules/strategy/__init__.py",
+                  "quant_server/api/routers/composite_router.py",
+                  "quant_server/tests/modules/test_strategy/test_weight_clamp.py",
+                  "quant_server/tests/modules/test_strategy/test_composite_events.py",
+                  "quant_server/tests/modules/test_strategy/test_composite_risk_wiring.py",
+                  "quant_server/tests/modules/test_strategy/test_composite_weights.py",
+                  "quant_server/tests/modules/test_strategy/test_risk_parity.py"
+              ],
+    "approvals":  {
+                      "S1":  {
+                                 "at":  "2026-11-27 13:20",
+                                 "note":  "用户 m01561 授权完整权限、代批"
+                             },
+                      "S2":  {
+                                 "at":  "2026-11-27 13:21",
+                                 "note":  "用户 m01561 授权完整权限、代批"
+                             },
+                      "S3":  {
+                                 "at":  "2026-11-27 13:21",
+                                 "note":  "用户 m01561 授权完整权限、代批"
+                             },
+                      "S4":  {
+                                 "at":  "2026-11-27 14:40",
+                                 "note":  "用户 m01561 授权完整权限、代批"
+                             },
+                      "S5":  {
+                                 "at":  "2026-11-27 14:40",
+                                 "note":  "用户 m01561 授权完整权限、代批"
+                             }
+                  }
 }
