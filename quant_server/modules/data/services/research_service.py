@@ -21,8 +21,11 @@ import pandas as pd
 from pandas import DataFrame
 from scipy import stats
 from sqlalchemy import select, and_
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
+from shared.database.models.data_models import EtfDaily  # noqa: F401（T5-2：ETF 收益取表）
 from shared.database.models.data_models import StockDaily
+from shared.utils.instrument import is_etf  # noqa: F401（T5-2：按资产类别分流）
 
 # 导入核心基础设施
 from core.engines.system.event_engine import EventEngine
@@ -90,6 +93,39 @@ def _safe_float(value: Any) -> Optional[float]:
         )
         return _MAX_FACTOR_VALUE if fv > 0 else -_MAX_FACTOR_VALUE
     return fv
+
+
+def _forward_research_return(
+	returns_data: Optional[DataFrame],
+	dt,
+	forward_period: int = 1,
+) -> Optional[Any]:
+	"""取 `dt` 之后第 `forward_period` 个交易日的横截面收益（前瞻收益单点）。
+
+	T5-2（17 号 §2-2）：IC 一直用前瞻收益，但分位数分析与稳定性分析写的是
+	`returns_data.loc[dt]`（**当日**收益），同一份报告里两种口径混用，
+	多空收益/胜率被系统性夸大。三处统一走本函数。
+
+	Returns:
+		前瞻收益 Series；`dt` 不在索引、或前视越界（末 `forward_period` 天）返回 None。
+	"""
+	if returns_data is None or len(getattr(returns_data, "index", [])) == 0:
+		return None
+	# T5-2："下一行"= 下一个交易日，前提是索引升序；倒序索引会取到更早的日期
+	if not returns_data.index.is_monotonic_increasing:
+		returns_data = returns_data.sort_index()
+	period = max(int(forward_period or 1), 1)
+	try:
+		dt_idx = returns_data.index.get_loc(dt)
+	except KeyError:
+		return None
+	if not isinstance(dt_idx, (int, np.integer)):
+		# 索引重复时 get_loc 返回切片/布尔掩码，无法唯一定位 → 视为不可用
+		return None
+	if dt_idx + period >= len(returns_data.index):
+		return None
+	forward_date = returns_data.index[dt_idx + period]
+	return returns_data.loc[forward_date]
 
 
 class FactorResearchService:
@@ -600,13 +636,15 @@ class FactorResearchService:
 				returns_data = await self._get_returns_data_for_analysis(
 					universe=universe,
 					start_date=start_date_date,
-					end_date=end_date_date
+					end_date=end_date_date,
+					# T5-2：因子实际覆盖的标的作为缺省池（当前只覆盖 ETF，盲取股票池必然交集为空）
+					codes=[str(c) for c in factor_data.columns],
 				)
 
 				if returns_data.empty:
 					logger.warning(
 						"因子分析失败 [%s / %s]: returns_data 为空 — "
-						"stock_daily 表中无行情数据，请确认日期范围内有交易数据且 universe 解析正确",
+						"未取得成分行情：可能是区间无交易日、标的池解析为空，或查询失败（详见上方日志）",
 						factor_name, analysis_type
 					)
 					return {
@@ -1508,19 +1546,11 @@ class FactorResearchService:
 				if dt in factor_data.index:
 					factor_values = factor_data.loc[dt]
 
-					# 获取下一期的收益数据
+					# 获取下一期的收益数据（前瞻收益单点，T5-2）
 					forward_period = int(parameters.get("forward_period", 1)) if parameters else 1
-					try:
-						dt_idx = returns_data.index.get_loc(dt)
-						if dt_idx + forward_period < len(returns_data.index):
-							forward_date = returns_data.index[dt_idx + forward_period]
-						else:
-							forward_date = None
-					except KeyError:
-						forward_date = None
+					forward_returns = _forward_research_return(returns_data, dt, forward_period)
 
-					if forward_date is not None and forward_date in returns_data.index:
-						forward_returns = returns_data.loc[forward_date]
+					if forward_returns is not None:
 
 						# 计算相关系数（IC）
 						# 确保 factor_values 和 forward_returns 是 Series 类型
@@ -1646,7 +1676,12 @@ class FactorResearchService:
 				if dt in factor_data.index and dt in returns_data.index:
 					# 确保 factor_values 和 forward_returns 是 Series 类型
 					factor_values = factor_data.loc[dt]
-					forward_returns = returns_data.loc[dt]
+					# T5-2：与 IC 同口径——用前瞻收益，而不是当日收益
+					forward_returns = _forward_research_return(
+						returns_data, dt, int(parameters.get("forward_period", 1)) if parameters else 1
+					)
+					if forward_returns is None:
+						continue
 					if isinstance(factor_values, pd.Series):
 						factor_values = factor_values.dropna()
 					if isinstance(forward_returns, pd.Series):
@@ -1857,7 +1892,10 @@ class FactorResearchService:
 								if dt in factor_data.index and dt in returns_data.index:
 									# 确保 factor_values 和 forward_returns 是 Series 类型
 									factor_values = factor_data.loc[dt]
-									forward_returns = returns_data.loc[dt]
+									# T5-2：与 IC 同口径——用前瞻收益（稳定性函数无 parameters，按 1 日）
+									forward_returns = _forward_research_return(returns_data, dt, 1)
+									if forward_returns is None:
+										continue
 									if isinstance(factor_values, pd.Series):
 										factor_values = factor_values.dropna()
 									if isinstance(forward_returns, pd.Series):
@@ -2244,44 +2282,90 @@ class FactorResearchService:
 			self,
 			universe: Optional[List[str]] = None,
 			start_date: Optional[date] = None,
-			end_date: Optional[date] = None
+			end_date: Optional[date] = None,
+			codes: Optional[List[str]] = None
 	) -> DataFrame:
 		"""
 		获取用于分析的收益数据
 
+		T5-2（17 号 §2-3）：按标的类型取表——场内基金查 `etf_daily`、其余查 `stock_daily`。
+		标的池优先 `universe`，其次 `codes`（因子数据实际覆盖的代码）。
+		历史上无池时会按「前 500 只」盲取（无 ORDER BY，
+		结果不确定），而 `factor_data` 当前只覆盖 ETF → 交集恒空、IC 恒 0。
+
 		Args:
-			universe: 股票池
+			universe: 标的池
 			start_date: 开始日期
 			end_date: 结束日期
+			codes: 因子数据覆盖的代码（与 `universe` 取交集；交集为空时回退到它）
 
 		Returns:
-			pd.DataFrame: 收益数据，行是日期，列是股票代码，值是收益率
+			pd.DataFrame: 收益数据，行是日期，列是标的代码，值是收益率
 		"""
 		try:
-			# 获取股票列表
-			if not universe:
-				stocks = await self.stock_repo.get_all(limit=500)
-				universe = [stock.ts_code for stock in stocks]
-
-			if not universe:
+			# 标的池（T5-2 评审 M1）：universe 与因子覆盖代码取**交集**优先。
+			# 只信 universe 会让默认入口（universe=["000300.SH"] → 300 只成分股）
+			# 与 ETF 因子数据完全不相交，收益列 ∩ 因子列 = ∅ → IC 恒 0。
+			universe_list = [str(c) for c in (universe or []) if c]
+			codes_list = [str(c) for c in (codes or []) if c]
+			pool: List[str] = []
+			if universe_list and codes_list:
+				code_set = set(codes_list)
+				overlap = [c for c in universe_list if c in code_set]
+				if overlap:
+					pool = overlap
+				else:
+					logger.warning(
+						"收益数据构建：universe 与因子覆盖代码无交集"
+						"（universe=%d 只 / codes=%d 只），已改用因子覆盖代码，"
+						"避免收益列为空导致 IC 恒 0",
+						len(universe_list),
+						len(codes_list),
+					)
+					pool = codes_list
+			elif universe_list:
+				pool = universe_list
+			else:
+				pool = codes_list
+			seen = set()
+			pool = [c for c in pool if not (c in seen or seen.add(c))]
+			if not pool:
+				logger.warning(
+					"收益数据构建：universe 与因子覆盖代码均为空，无法计算收益（拒绝盲取前 500 只）"
+				)
 				return pd.DataFrame()
 
 			# 构建日期过滤条件
 			start_dt = datetime.combine(start_date, datetime.min.time()) if isinstance(start_date, date) else start_date
 			end_dt = datetime.combine(end_date, datetime.min.time()) if isinstance(end_date, date) else end_date
 
-			# 单次批量查询：一次 DB 往返获取所有股票的行情数据（消除 N+1）
-			stmt = select(StockDaily).where(
-				and_(
-					StockDaily.ts_code.in_(universe),
-					StockDaily.trade_date >= start_dt,
-					StockDaily.trade_date <= end_dt
-				)
-			).order_by(StockDaily.trade_date, StockDaily.ts_code)
-			result = await self.session.execute(stmt)
-			quotes = result.scalars().all()
+			# 按资产类别分流：场内基金查 etf_daily，其余查 stock_daily（T5-2 / §2-3）
+			etf_codes = [c for c in pool if is_etf(c)]
+			stock_codes = [c for c in pool if not is_etf(c)]
 
-			# 按股票分组构建收益数据
+			quotes: List[Any] = []
+			if stock_codes:
+				stmt = select(StockDaily).where(
+					and_(
+						StockDaily.ts_code.in_(stock_codes),
+						StockDaily.trade_date >= start_dt,
+						StockDaily.trade_date <= end_dt
+					)
+				).order_by(StockDaily.trade_date, StockDaily.ts_code)
+				result = await self.session.execute(stmt)
+				quotes.extend(result.scalars().all())
+			if etf_codes:
+				stmt_etf = select(EtfDaily).where(
+					and_(
+						EtfDaily.ts_code.in_(etf_codes),
+						EtfDaily.trade_date >= start_dt,
+						EtfDaily.trade_date <= end_dt
+					)
+				).order_by(EtfDaily.trade_date, EtfDaily.ts_code)
+				result_etf = await self.session.execute(stmt_etf)
+				quotes.extend(result_etf.scalars().all())
+
+			# 按标的代码分组构建收益数据
 			returns_data: Dict[str, List[Dict[str, Any]]] = {}
 			for quote in quotes:
 				if quote.close is not None and quote.pre_close is not None and quote.pre_close != 0:
@@ -2289,6 +2373,19 @@ class FactorResearchService:
 					if quote.ts_code not in returns_data:
 						returns_data[quote.ts_code] = []
 					returns_data[quote.ts_code].append({'trade_date': quote.trade_date, 'return': ret})
+
+			covered = len(returns_data)
+			logger.info(
+				"收益数据构建：请求 %d 只（ETF %d / 股票 %d），有行情 %d 只，覆盖率 %.1f%%",
+				len(pool), len(etf_codes), len(stock_codes), covered,
+				(covered * 100.0 / len(pool)) if pool else 0.0,
+			)
+			missing = [c for c in pool if c not in returns_data]
+			if missing:
+				logger.warning(
+					"收益数据构建：%d 只标的在该区间无行情（示例：%s）",
+					len(missing), ", ".join(missing[:5]),
+				)
 
 			if not returns_data:
 				return pd.DataFrame()
@@ -2303,8 +2400,9 @@ class FactorResearchService:
 			returns_df.index = pd.to_datetime(returns_df.index)
 			return returns_df
 
-		except Exception as e:
-			logger.error(f"获取收益数据失败: {str(e)}")
+		except SQLAlchemyError:
+			# 只兜数据库层错误；代码/参数错误必须冒泡（否则会被误读成「区间没有行情」）
+			logger.exception("获取收益数据失败（数据库层，请检查表/列/连接）")
 			return pd.DataFrame()
 
 	async def _get_financial_data (

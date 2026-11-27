@@ -236,4 +236,44 @@ class FactorDefinitionRepository(BaseRepository[FactorDefinition]):
 		}
 
 	def _dict_to_json (self, parameters):
-		pass
+		"""把 dict/list 归一化成「可写入 JSON/JSONB 列的 Python 对象」。
+
+		T5-2（17 号 §2-5）：历史实现是 `pass` → 永远返回 None →
+		`parameters` / `data_requirements` 列永远写 NULL。
+
+		注意（评审 R2）：这两列是 `JSON`/`JSONB`，SQLAlchemy 会自行序列化 dict。
+		**不能返回 JSON 文本**——那会被二次编码成 `"{\"a\": 1}"`，消费方
+		（`research_service.py` 与 `handlers.py` 的 `parameters or {}`）拿到的是
+		str 而不是 dict。所以这里只做归一化与类型清洗，返回值仍是 Python 对象。
+
+		`None` 返回 `None`（写真正的 NULL）；str 输入按 JSON 解析后返回对象，
+		解析失败则原样返回。
+		"""
+		if parameters is None:
+			return None
+		import datetime as _dt
+		import enum as _enum
+		import json as _json
+		from decimal import Decimal as _Decimal
+
+		if isinstance(parameters, str):
+			try:
+				return _json.loads(parameters)
+			except (TypeError, ValueError):
+				return parameters
+
+		def _default(obj):
+			if isinstance(obj, _Decimal):
+				return float(obj)
+			if isinstance(obj, (_dt.datetime, _dt.date)):
+				return obj.isoformat()
+			if isinstance(obj, _enum.Enum):
+				return obj.value
+			if isinstance(obj, (set, tuple)):
+				# 排序保证跨进程确定（set 迭代顺序受 PYTHONHASHSEED 影响）
+				return sorted(obj, key=str)
+			return str(obj)
+
+		return _json.loads(
+			_json.dumps(parameters, ensure_ascii=False, default=_default, sort_keys=True)
+		)
