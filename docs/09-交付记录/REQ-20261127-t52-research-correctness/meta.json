@@ -5,8 +5,15 @@
   "status": "DONE",
   "created": "2026-11-27",
   "updated": "2026-11-27",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "79f9034"
+  ],
+  "scope": [
+    "quant_server/modules/data/services/research_service.py",
+    "quant_server/shared/database/repositories/analysis/factor/factor_definition_repo.py",
+    "quant_server/tests/modules/test_data/test_research_forward_alignment.py",
+    "quant_server/tests/shared/test_database/test_factor_definition_json.py"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-27 08:35",
