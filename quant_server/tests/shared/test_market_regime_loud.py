@@ -108,12 +108,52 @@ def test_band_default_is_single_source():
 
 
 def test_mixed_key_types_are_sorted_by_iso():
-    # date 与 str 混用不应抛异常，且按 ISO 顺序取末 250 条
-    base = _series(250, close=100.0)
-    item = list(base.items())
-    mixed = dict(item[:125])
-    mixed.update({date.fromisoformat(k): v for k, v in item[125:]})
-    assert mr.compute_regime(mixed, date(2026, 1, 1)) == 1
+    """date 与 str 混用：按 ISO 排序后给出**真实判定**（旧实现 TypeError → 静默 1）。
+
+    构造末 250 条线性 100→140（均值≈120）、末日 140 > 120×1.03=123.6 → BULL=2；
+    键一半为 str、一半为 date。旧实现 mixed 键抛 TypeError 被吞成 return 1，本用例红。
+    """
+    dates = [(date(2025, 1, 1) + timedelta(days=i)).isoformat() for i in range(250)]
+    closes = {}
+    for i, d in enumerate(dates):
+        val = 100.0 + i * (40.0 / 249.0)
+        closes[date.fromisoformat(d) if i % 2 else d] = val
+    assert mr.compute_regime(closes, dates[-1]) == 2
+
+
+def test_insufficient_warning_mentions_trade_date(caplog):
+    """告警文案必须能被定位到具体判定日。"""
+    mr._WARNED.clear()
+    with caplog.at_level(logging.WARNING, logger=mr.__name__):
+        mr.compute_regime({"2025-01-02": 100.0}, "2025-01-03")
+    assert "2025-01-03" in caplog.text
+
+
+def test_span_margin_250_weekdays_does_not_warn(caplog):
+    """250 个工作日跨约 349 自然日（< 400 上限），不得误报缺日。"""
+    mr._WARNED.clear()
+    dates = []
+    cur = date(2025, 1, 6)
+    while len(dates) < 250:
+        if cur.weekday() < 5:
+            dates.append(cur.isoformat())
+        cur += timedelta(days=1)
+    span = (date.fromisoformat(dates[-1]) - date.fromisoformat(dates[0])).days
+    assert 340 < span < 400, span
+    with caplog.at_level(logging.WARNING, logger=mr.__name__):
+        mr.compute_regime({d: 100.0 for d in dates}, dates[-1])
+    assert "行情疑似缺日" not in caplog.text
+
+
+def test_span_over_limit_warns(caplog):
+    """250 条跨 >400 自然日须报缺日（本例约 420 天）。"""
+    mr._WARNED.clear()
+    dates = [(date(2025, 1, 1) + timedelta(days=round(i * 1.69))).isoformat() for i in range(250)]
+    span = (date.fromisoformat(dates[-1]) - date.fromisoformat(dates[0])).days
+    assert span > 400, span
+    with caplog.at_level(logging.WARNING, logger=mr.__name__):
+        mr.compute_regime({d: 100.0 for d in dates}, dates[-1])
+    assert "行情疑似缺日" in caplog.text
 
 
 # ── 4. breadth_to_regime 仍未接线 ───────────────────────────

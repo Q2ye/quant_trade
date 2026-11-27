@@ -5,10 +5,14 @@
 对每个交易日进行分类：BULL / NEUTRAL / BEAR，并计算辅助指标。
 结果写入 ``market_state_daily`` 表。
 
-⚠ 定位（17 号 §8-4，2026-11-27 T6-1 明确）：本模块产出的 ``market_state_daily.regime``
-**仅供展示（大盘状态雷达）与 ETF 因子输入**，**不参与**资金分配与策略择时；
-那两者统一走 ``shared.market_regime.compute_regime``（CSI500 vs MA250 ±3%）。
-两套口径可能给出不同结果，属于已知设计取舍；合并须先量化一致率（T6-1.4）。
+⚠ 定位（17 号 §8-4，2026-11-27 T6-1 明确，同日复审订正）：本模块产出的
+``market_state_daily.regime`` **只用于展示（大盘状态雷达）与 ETF 因子特征**——
+它经 ``factor_data.market_regime`` 进入 ETF 底部策略（``bottom_strategy._get_regime``），
+影响买入阈值调整、候选入池上限与权重（``bottom_strategy.py:358-364`` / ``:517`` /
+``:829-835`` / ``:673``），并作为 LightGBM 特征间接参与打分；但它 **不是** 资金分配口径，
+也 **不是** regime 门的判定源（后者统一走 ``shared.market_regime.compute_regime``，
+CSI500 vs MA250 ±3%）。**因此合并两套口径的风险高于「纯展示」**——须先量化一致率
+（T6-1.4）并评估对 ETF 阈值/仓位的影响，再决定是否合并；两套口径可能给出不同结果。
 
 分类规则（基于沪深300 + 中证500）:
   BULL   ← close > MA20 > MA60 AND MA20_slope > 0
