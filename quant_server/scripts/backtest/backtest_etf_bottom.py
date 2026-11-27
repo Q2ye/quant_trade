@@ -61,7 +61,9 @@ CONFIRM_ENABLED = True
 EXTREME_FILTER_ENABLED = True
 EXTREME_GAP_THRESHOLD = 0.12
 INITIAL_CAPITAL = 1_000_000
-COMMISSION = 0.0001    # 万分之一佣金（万一免五）
+# T5-1：成本口径统一到服务端同一档（场内基金 → trading_costs.ETF）
+# 此前该脚本只扣佣金、完全不计滑点 → 收益系统性高估。
+from modules.backtest.engines.trading_costs import ETF, buy_cost, fill_price, sell_cost  # noqa: E402
 
 
 async def load_model():
@@ -153,11 +155,15 @@ def _enter_trade(etf, td, bar, proba, regime_val, positions, available, capital,
     shares = int(alloc / bar["close"] / 100) * 100
     if shares < 100:
         return 0
-    cost = shares * bar["close"] * (1 + COMMISSION)
+    def _buy_total(sh: int) -> float:
+        gross = sh * fill_price(bar["close"], ETF, "buy")
+        return gross + buy_cost(gross, ETF)
+
+    cost = _buy_total(shares)
     if cost > available * 0.45:
-        cost = available * 0.45
-        shares = int(cost / (bar["close"] * (1 + COMMISSION)) / 100) * 100
-        cost = shares * bar["close"] * (1 + COMMISSION)
+        budget = available * 0.45
+        shares = int(budget / fill_price(bar["close"], ETF, "buy") / 100) * 100
+        cost = _buy_total(shares)
     if shares < 100:
         return 0
     positions[etf] = {
@@ -298,7 +304,8 @@ def run_backtest(model, feature_names, scaler, factor_data, price_data, threshol
                             exit_reason = "tier_trail"
 
             if exit_reason:
-                exit_value = pos["shares"] * bar["close"] * (1 - COMMISSION)
+                proceeds = pos["shares"] * fill_price(bar["close"], ETF, "sell")
+                exit_value = proceeds - sell_cost(proceeds, ETF)
                 if exit_reason == "data_anomaly":
                     exit_value = pos["cost"] * (1 + pnl)
                 pnl_amt = exit_value - pos["cost"]

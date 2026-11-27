@@ -46,29 +46,26 @@ SKIP = int(os.environ.get("SMALL_CAP_SKIP", "10"))  # 剔除最小 N 只（0=等
 POOL_TOP = 210              # 流通市值前 N
 STOP_LOSS = -0.09           # 个股止损 -9%
 
-# ---- 交易成本（修复 2026-09-12）----
-# 此前该脚本零成本 → 微盘（高换手）收益被系统性高估。
-COMMISSION_RATE = 0.0001     # 佣金万1（单边）
-MIN_COMMISSION = 0.0         # 最低佣金 0 —— 账户为「万一免五」，无 5 元门槛
-STAMP_DUTY_RATE = 0.001      # 印花税 0.1%（仅卖出）
-TRANSFER_FEE_RATE = 0.00002  # 过户费 0.002%（双向）
-SLIPPAGE = 0.0002            # 单边滑点 0.02%
+# ---- 交易成本（T5-1：改用服务端同一口径，2026-11-27）----
+# 此前脚本自留 SLIPPAGE=0.0002（服务端 0.001）→ 微盘（高换手）收益被高估。
+# 现统一引用 modules.backtest.engines.trading_costs.STOCK。
+from modules.backtest.engines.trading_costs import STOCK, buy_cost, fill_price, sell_cost  # noqa: E402
+
 FEE_BUFFER = 0.002           # 下单预留费用缓冲
 
 
 def _fees(amount: float, direction: str) -> float:
-    """A股单边交易费用合计：佣金 + 过户费 (+ 卖出印花税)。"""
-    commission = max(amount * COMMISSION_RATE, MIN_COMMISSION)
-    transfer = amount * TRANSFER_FEE_RATE
-    stamp = amount * STAMP_DUTY_RATE if direction == "sell" else 0.0
-    return commission + transfer + stamp
+    """单边交易费用合计（口径见 trading_costs.STOCK，滑点不在费用内）。"""
+    if direction == "sell":
+        return sell_cost(amount, STOCK)
+    return buy_cost(amount, STOCK)
 
 
 class SmokePortfolio:
     """简化持仓模拟（入场当日收盘、离场次日开盘）。
 
     修复 2026-09-12：此前零交易成本，现计入佣金（万1，账户免五无门槛）、
-    印花税（0.1% 卖出）、过户费（0.002%）与单边滑点 0.02%。
+    印花税（0.1% 卖出）、过户费（0.002%）与单边滑点 0.1%。
     """
 
     def __init__(self, initial_capital: float = INITIAL_CAPITAL):
@@ -86,7 +83,7 @@ class SmokePortfolio:
             price = prices.get(code, 0.0)
             if price <= 0:
                 continue
-            gross = qty * price * (1.0 - SLIPPAGE)
+            gross = qty * fill_price(price, STOCK, "sell")
             self.cash += gross - _fees(gross, "sell")
             h = self.holdings.get(code)
             if h:
@@ -101,7 +98,7 @@ class SmokePortfolio:
             return
         equity = self.cash + sum(h["qty"] * price for c, h in self.holdings.items())
         amount = min(equity * weight, self.cash)
-        cost_per_share = price * (1.0 + SLIPPAGE)
+        cost_per_share = fill_price(price, STOCK, "buy")
         # 预留费用缓冲，避免含费后超出可用现金
         qty = int(amount / (cost_per_share * (1.0 + FEE_BUFFER)) / LOT) * LOT
         if qty <= 0:

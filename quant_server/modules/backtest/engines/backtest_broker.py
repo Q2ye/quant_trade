@@ -68,6 +68,12 @@ import pandas as pd
 from core.engines.base.engine_base import EngineBase, EngineConfigEntity
 from core.engines.types.entities import BarData
 from core.engines.types.enums import EngineType
+from modules.backtest.engines.trading_costs import (
+    BROKER_ORDER_DEFAULT_STAMP_TAX,
+    ETF,
+    STOCK,
+    broker_fees,
+)
 from shared.utils.instrument import is_etf
 
 logger = logging.getLogger(__name__)
@@ -103,7 +109,7 @@ class BrokerOrder:
     fill_date: Optional[date] = None         # 成交日期（T+1），未成交时为 None
     fill_price: Optional[float] = None       # 实际成交价（考虑滑点后的开盘价）
     commission: float = 0.0                  # 佣金（成交时计算）
-    stamp_tax: float = 0.0                   # 印花税（仅卖出方向，成交时计算）
+    stamp_tax: float = BROKER_ORDER_DEFAULT_STAMP_TAX  # 成交结果字段；未成交占位 0.0，成交时按 config 重算
     transfer_fee: float = 0.0                # 过户费（买卖双向，成交时计算）
     # v6.11: 执行模式
     #   "open"    — 次日开盘价成交（默认，T+1 传统撮合）
@@ -192,19 +198,19 @@ class BacktestBrokerConfig:
     initial_capital: float = 1_000_000    # 初始资金（默认 100 万）
 
     # ---- 费率（A 股标准） ----
-    commission_rate: float = 0.0001       # 佣金费率 万分之一（0.01%），万一免五；股票/基金同
-    min_commission: float = 0.0           # 最低佣金 0 元（免五，无最低限制）
-    stamp_tax: float = 0.001              # 印花税 千分之一（0.1%），股票仅卖出方向征收
-    transfer_fee_rate: float = 0.00002    # 过户费 十万分之二（0.002%），股票买卖双向
+    commission_rate: float = STOCK.commission_rate  # 万分之一（0.01%），万一免五；口径见 trading_costs.STOCK
+    min_commission: float = STOCK.min_commission  # 免五，无最低限制
+    stamp_tax: float = STOCK.stamp_tax  # 千分之一（0.1%），股票仅卖出方向征收
+    transfer_fee_rate: float = STOCK.transfer_fee_rate  # 十万分之二，股票买卖双向
 
     # ---- 费率（场内基金 ETF/LOF：免征印花税与过户费） ----
     # 依据：证券交易印花税仅对股票及以股票为基础的存托凭证征收，基金免征；
     #       过户费为股票登记结算费用，场内基金不收。默认 0 即按实际规则执行。
-    stamp_tax_etf: float = 0.0            # 场内基金印花税率（免征 → 0）
-    transfer_fee_rate_etf: float = 0.0    # 场内基金过户费率（免征 → 0）
+    stamp_tax_etf: float = ETF.stamp_tax  # 场内基金印花税（免征 → 0）
+    transfer_fee_rate_etf: float = ETF.transfer_fee_rate  # 场内基金过户费（免征 → 0）
 
     # ---- 执行 ----
-    slippage: float = 0.001               # 滑点 0.1%（买入向上滑，卖出向下滑）
+    slippage: float = STOCK.slippage  # 0.1%（买入向上滑、卖出向下滑），口径见 trading_costs.STOCK
 
     # ---- A 股制度 ----
     t_plus_1: bool = True                 # T+1 制度开关（True 时当日买入不可卖）
@@ -775,17 +781,17 @@ class BacktestBroker(EngineBase):
             return None
 
         # ---- 计算交易费用（股票与场内基金费率不同：ETF/LOF 免征印花税与过户费）----
+        # 公式单点在 `trading_costs.broker_fees`（与脚本侧 buy_cost/sell_cost 同一算式），
+        # 避免服务端与脚本各写一份后再次漂移（T5-1）。
         stamp_tax_rate, transfer_fee_rate = self._fee_rates(order.ts_code)
-        commission = max(
-            fill_amount * self.config.commission_rate,
-            self.config.min_commission,    # A 股最低佣金 5 元
+        commission, stamp_tax, transfer_fee = broker_fees(
+            fill_amount,
+            commission_rate=self.config.commission_rate,
+            min_commission=self.config.min_commission,
+            stamp_tax_rate=stamp_tax_rate,
+            transfer_fee_rate=transfer_fee_rate,
+            is_sell=order.direction == "SHORT",
         )
-        stamp_tax = (
-            fill_amount * stamp_tax_rate
-            if order.direction == "SHORT"   # 印花税仅卖出方向征收
-            else 0.0
-        )
-        transfer_fee = fill_amount * transfer_fee_rate  # 过户费双向
 
         # ---- 资金结算（在标记成交之前，LONG 方向可能需要缩减/取消） ----
         total_cost = fill_amount + commission + stamp_tax + transfer_fee
@@ -814,9 +820,14 @@ class BacktestBroker(EngineBase):
                     return None  # 不加入挂单队列，直接丢弃
                 # 按可负担量重算：缩减 fill_amount / commission / stamp_tax / transfer_fee
                 fill_amount = fill_price * affordable_qty
-                commission = max(fill_amount * self.config.commission_rate, self.config.min_commission)
-                stamp_tax = 0.0  # 买入无印花税
-                transfer_fee = fill_amount * transfer_fee_rate
+                commission, stamp_tax, transfer_fee = broker_fees(
+                    fill_amount,
+                    commission_rate=self.config.commission_rate,
+                    min_commission=self.config.min_commission,
+                    stamp_tax_rate=stamp_tax_rate,
+                    transfer_fee_rate=transfer_fee_rate,
+                    is_sell=False,
+                )
                 total_cost = fill_amount + commission + stamp_tax + transfer_fee
                 order.quantity = affordable_qty
                 order.fill_price = fill_price

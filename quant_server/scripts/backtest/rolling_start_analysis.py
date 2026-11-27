@@ -44,7 +44,7 @@ def _progress(msg: str) -> None:
 INITIAL_CAPITAL = 1_000_000.0
 LOT = 100
 END = "2026-09-04"
-COST = 0.0001 + 0.0002  # 万1佣金 + 0.02%滑点（单边）
+from modules.backtest.engines.trading_costs import STOCK, buy_cost, fill_price, sell_cost  # noqa: E402  (T5-1: 收支共享成本档)
 DEFAULT_STARTS = ["2021-09-07", "2022-03-01", "2022-11-01", "2023-09-01", "2024-09-01", "2025-03-03"]
 
 
@@ -70,7 +70,8 @@ class RollingPortfolio:
                     "code": code, "pnl_pct": pnl,
                     "entry_date": h["entry_date"], "exit_date": td,
                 })
-                self.cash += h["qty"] * price * (1.0 - COST)
+                gross = fill_price(price, STOCK, "sell") * h["qty"]
+                self.cash += gross - sell_cost(gross)
                 self.holdings.pop(code, None)
             elif h:
                 still_pending.append(code)
@@ -89,7 +90,8 @@ class RollingPortfolio:
             qty = int(amount / price / LOT) * LOT
             if qty <= 0:
                 continue
-            self.cash -= qty * price * (1.0 + COST)
+            gross = fill_price(price, STOCK, "buy") * qty
+            self.cash -= gross + buy_cost(gross)
             self.holdings[code] = {"qty": qty, "entry_price": price, "entry_date": td}
         self.pending_entries.clear()
 

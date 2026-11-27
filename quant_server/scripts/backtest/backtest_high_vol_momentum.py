@@ -34,28 +34,20 @@ LOT = 100          # A股最小手数
 START = "2026-08-03"
 END = "2026-09-04"
 
-# ---- 交易成本（修复 2026-09-12）----
-# 此前该脚本零成本，导致高波动（高频轮动·股票）的收益被系统性高估。
-# 股票卖出需缴印花税、佣金有 5 元最低门槛——实盘账户仅 2 万元时占比可观。
-COMMISSION_RATE = 0.0001     # 佣金万1（单边）
-MIN_COMMISSION = 0.0         # 最低佣金 0 —— 账户为「万一免五」，无 5 元门槛
-STAMP_DUTY_RATE = 0.001      # 印花税 0.1%（仅卖出，股票适用）
-TRANSFER_FEE_RATE = 0.00002  # 过户费 0.002%（双向）
-SLIPPAGE = 0.0002            # 单边滑点 0.02%
+# ---- 交易成本（T5-1：改用服务端同一口径，2026-11-27）----
+# 此前脚本自留 SLIPPAGE=0.0002（服务端 0.001），收益被系统性高估。
+# 现统一引用 modules.backtest.engines.trading_costs.STOCK：
+# 佣金万1（免五）、印花税千1（仅卖）、过户费十万分之二、滑点千1。
+from modules.backtest.engines.trading_costs import STOCK, buy_cost, fill_price, sell_cost  # noqa: E402
+
 FEE_BUFFER = 0.002           # 下单预留费用缓冲，避免含费后超出可用现金
 
 
 def _fees(amount: float, direction: str) -> float:
-    """A股单边交易费用合计：佣金 + 过户费 (+ 卖出印花税)。
-
-    Args:
-        amount: 成交金额（已含滑点的口径）
-        direction: "buy" 或 "sell"
-    """
-    commission = max(amount * COMMISSION_RATE, MIN_COMMISSION)
-    transfer = amount * TRANSFER_FEE_RATE
-    stamp = amount * STAMP_DUTY_RATE if direction == "sell" else 0.0
-    return commission + transfer + stamp
+    """单边交易费用合计（口径见 trading_costs.STOCK，滑点不在费用内）。"""
+    if direction == "sell":
+        return sell_cost(amount, STOCK)
+    return buy_cost(amount, STOCK)
 
 
 class SmokePortfolio:
@@ -66,7 +58,7 @@ class SmokePortfolio:
     的口径都不一致 → 回测偏乐观。现统一为买卖均次日开盘，与 RollingPortfolio 同序（先卖后买）。
 
     修复 2026-09-12：此前**零交易成本**（收益系统性虚高）。现计入佣金（万1，账户免五无门槛）、
-    印花税（0.1%，仅卖出）、过户费（0.002%，双向）与单边滑点 0.02%。
+    印花税（0.1%，仅卖出）、过户费（0.002%，双向）与单边滑点 0.1%。
     """
 
     def __init__(self, initial_capital: float = INITIAL_CAPITAL):
@@ -87,7 +79,7 @@ class SmokePortfolio:
             price = prices_open.get(code, 0.0)
             h = self.holdings.get(code)
             if h and price > 0:
-                gross = h["qty"] * price * (1.0 - SLIPPAGE)
+                gross = h["qty"] * fill_price(price, STOCK, "sell")
                 self.cash += gross - _fees(gross, "sell")
                 self.holdings.pop(code, None)
             elif h:
@@ -103,7 +95,7 @@ class SmokePortfolio:
                 continue
             equity = self.equity(prices_open)
             amount = min(equity * weight, self.cash)
-            cost_per_share = price * (1.0 + SLIPPAGE)
+            cost_per_share = fill_price(price, STOCK, "buy")
             # 预留费用缓冲，避免含费后超出可用现金
             qty = int(amount / (cost_per_share * (1.0 + FEE_BUFFER)) / LOT) * LOT
             if qty <= 0:

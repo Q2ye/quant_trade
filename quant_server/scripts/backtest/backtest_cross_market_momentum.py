@@ -28,9 +28,8 @@ INITIAL_CAPITAL = 1_000_000.0
 LOT = 100
 START = "2021-01-01"
 END = "2026-08-07"
-COMMISSION_RATE = 0.0001   # 万1（ETF 佣金，单边）
-SLIPPAGE = 0.0002          # 0.02%（流动性 ETF 单边滑点）
-COST_PER_SIDE = COMMISSION_RATE + SLIPPAGE
+# T5-1：成本口径统一到服务端同一档（场内基金 → trading_costs.ETF）
+from modules.backtest.engines.trading_costs import ETF, buy_cost, fill_price, sell_cost  # noqa: E402
 
 
 class SmokePortfolio:
@@ -52,7 +51,8 @@ class SmokePortfolio:
             price = prices_open.get(code, 0.0)
             if price <= 0:
                 continue
-            self.cash += qty * price * (1.0 - COST_PER_SIDE)
+            proceeds = qty * fill_price(price, ETF, "sell")
+            self.cash += proceeds - sell_cost(proceeds, ETF)
             h = self.holdings.get(code)
             if h:
                 h["qty"] -= qty
@@ -70,7 +70,8 @@ class SmokePortfolio:
             qty = int(amount / price / LOT) * LOT
             if qty <= 0:
                 continue
-            self.cash -= qty * price * (1.0 + COST_PER_SIDE)
+            gross = qty * fill_price(price, ETF, "buy")
+            self.cash -= gross + buy_cost(gross, ETF)
             h = self.holdings.get(code)
             if h:
                 total_qty = h["qty"] + qty
