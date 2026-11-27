@@ -5,8 +5,13 @@
   "status": "DONE",
   "created": "2026-11-27",
   "updated": "2026-11-27",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "01179e1"
+  ],
+  "scope": [
+    "quant_server/modules/strategy/strategies/etf/bottom_strategy.py",
+    "quant_server/tests/modules/test_strategy/test_bottom_p4_t1_guard.py"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-27 18:47",
