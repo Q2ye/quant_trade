@@ -5,8 +5,16 @@
   "status": "DONE",
   "created": "2026-11-27",
   "updated": "2026-11-27",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "d5b8636"
+  ],
+  "scope": [
+    "quant_server/modules/backtest/engines/trading_costs.py",
+    "quant_server/modules/backtest/engines/backtest_broker.py",
+    "quant_server/scripts/backtest/",
+    "quant_server/tests/modules/test_backtest/test_trading_costs.py",
+    "docs/09-交付记录/REQ-20261127-t51-cost-unify/"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-27 07:36",
