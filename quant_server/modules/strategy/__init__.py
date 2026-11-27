@@ -14,6 +14,7 @@
 - handlers: API处理函数
 """
 
+import functools
 import logging
 
 # 导入子模块
@@ -72,6 +73,43 @@ __all__ = [
 
 
 # 模块初始化函数 - 符合主启动文件期望的接口
+def _build_composite_service(session, strategy_manager, event_engine=None):
+    """构造 `CompositeService` 的唯一入口（生产路径走这里）。
+
+    17 号 §8-9 / T6-5：调仓事件必须拿到真的事件引擎 —— 早前两处生产构造点都没传
+    `event_engine`，导致 `PortfolioRebalanceEvent` 永远不会发出（评审 F1）。
+    """
+    from modules.strategy.services.composite_service import CompositeService
+
+    return CompositeService(
+        session=session,
+        strategy_manager=strategy_manager,
+        event_engine=event_engine,
+    )
+
+
+async def run_composite_rebalance_task(today=None, *, main_engine, event_engine):
+    """日终组合 rebalance（模块级函数，便于单测直接驱动）。
+
+    17 号 §8-9 / T6-5：`event_engine` 是**必填关键字实参** —— 早前它由 `initialize`
+    里的闭包捕获，漏传时不会有任何报错，只是事件永远发不出去（二轮评审 N1 指出这种
+    回退无法被任何用例捕获）。改为模块级函数 + `functools.partial` 绑定后：
+    ① 函数体可被单测直接驱动；② 注册处漏传 `event_engine` 会在任务运行时抛
+    `TypeError`（响铃）而不是静默降级。
+    """
+    from shared.database.session import get_session_manager
+
+    strategy_mgr = await main_engine.get_module_engine("strategy_manager")
+    sm = get_session_manager()
+    try:
+        async with sm.get_session() as _cs:
+            svc = _build_composite_service(_cs, strategy_mgr, event_engine)
+            result = await svc.run_daily_rebalance()
+            logger.info("组合每日 rebalance 完成: %s", result.get("processed", 0))
+    except Exception as e:
+        logger.warning("组合每日 rebalance 失败（非致命）: %s", e)
+
+
 async def initialize (
         main_engine=None,
         event_engine=None,
@@ -124,18 +162,13 @@ async def initialize (
 
         # ===== 2026-08 C15：注册日终驱动任务（依赖反转，闭包捕获 main_engine）=====
         if main_engine and hasattr(main_engine, "register_daily_task"):
-            async def _task_rebalance(today):
-                from shared.database.session import get_session_manager
-                from modules.strategy.services.composite_service import CompositeService
-                strategy_mgr = await main_engine.get_module_engine("strategy_manager")
-                sm = get_session_manager()
-                try:
-                    async with sm.get_session() as _cs:
-                        svc = CompositeService(session=_cs, strategy_manager=strategy_mgr)
-                        result = await svc.run_daily_rebalance()
-                        logger.info("组合每日 rebalance 完成: %s", result.get("processed", 0))
-                except Exception as e:
-                    logger.warning("组合每日 rebalance 失败（非致命）: %s", e)
+            # 依赖反转：把 main_engine / event_engine 绑成关键字实参，函数体在
+            # run_composite_rebalance_task 里（可被单测直接驱动）。
+            _task_rebalance = functools.partial(
+                run_composite_rebalance_task,
+                main_engine=main_engine,
+                event_engine=event_engine,
+            )
 
             async def _task_drive(today):
                 strategy_mgr = await main_engine.get_module_engine("strategy_manager")

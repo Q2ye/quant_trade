@@ -47,12 +47,15 @@ def _get_main_engine():
 def _get_service(db: AsyncSession) -> CompositeService:
 	"""创建 CompositeService。strategy_manager 由 MainEngine 全局单例注入。"""
 	mgr = None
+	ev = None
 	engine = _get_main_engine()
 	if engine is not None:
 		mgr = engine.get_module_engine("strategy_manager") if hasattr(engine, 'get_module_engine') else None
+		ev = getattr(engine, "event_engine", None)
 		if mgr is None:
 			logger.warning("CompositeService: strategy_manager 未就绪，组合功能可能受限")
-	return CompositeService(session=db, strategy_manager=mgr)
+	# 17 号 §8-9：不注入 event_engine 则调仓事件永不发出（评审 F1）
+	return CompositeService(session=db, strategy_manager=mgr, event_engine=ev)
 
 
 # =============================================================================

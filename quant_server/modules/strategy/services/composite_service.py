@@ -611,9 +611,74 @@ class CompositeService:
 
         await self.session.commit()
         logger.info(f"组合 {group_id} rebalance: regime={regime}, alloc={new_allocation}, total={account_total:,.0f}")
+
+        # 7. 组合调仓事件广播（17 号 §8-9 / T6-5）：资金已落库之后才发，
+        # 这样事件里的 from/to 是"已生效"的值。异常会被吞掉（评审要求：事件不得影响调仓）。
+        await self._emit_portfolio_event(
+            group_id=group_id,
+            trade_date=date.today().isoformat(),
+            regime=regime,
+            allocation=new_allocation,
+            account_total=account_total,
+            capital_changes=capital_changes,
+            verdict=verdict,
+        )
+
         return {"regime": regime, "allocation": new_allocation,
                 "account_total": account_total, "capital_changes": capital_changes,
                 "constraints": verdict.to_dict()}
+
+    async def _emit_portfolio_event(
+        self,
+        *,
+        group_id: str,
+        trade_date: str,
+        regime: int,
+        allocation: Dict[str, float],
+        account_total: float,
+        capital_changes: List[Dict],
+        verdict=None,
+    ) -> None:
+        """发出 `PortfolioRebalanceEvent`（广播，不承载控制流）。
+
+        - 无事件引擎 → 静默跳过（`getattr` 容错：手工装配的实例未必有该属性）；
+        - `put` 抛错 → WARNING 后继续，绝不影响资金落地（8-9 的边界）。
+        """
+        engine = getattr(self, "event_engine", None)
+        if engine is None:
+            return
+        try:
+            changes_by_leg: Dict[str, Dict[str, float]] = {}
+            for item in capital_changes or []:
+                leg = str(item.get("allocator_id", ""))
+                if not leg:
+                    continue
+                changes_by_leg[leg] = {
+                    "from": item.get("old_capital", 0.0),
+                    "to": item.get("new_capital", 0.0),
+                }
+            from modules.strategy.events.portfolio_events import (
+                PortfolioRebalanceEvent,
+            )
+
+            event = PortfolioRebalanceEvent(
+                composite_group_id=str(group_id),
+                trade_date=trade_date,
+                regime=regime,
+                allocation=allocation,
+                account_total=account_total,
+                capital_changes=changes_by_leg,
+                constraints=verdict.to_dict() if verdict is not None else None,
+            )
+            # 评审 F2：EventEngine.put 是 `async def put(...) -> bool`，
+            # 不 await 会让协程永不执行（事件静默丢失），也拿不到"队列满"的 False。
+            accepted = await engine.put(event)
+            if not accepted:
+                logger.warning(
+                    f"[组合事件] 组合 {group_id} 调仓事件因队列满被丢弃（不影响调仓）"
+                )
+        except Exception as exc:  # noqa: BLE001 —— 事件失败不能影响调仓
+            logger.warning(f"[组合事件] 组合 {group_id} 调仓事件发送失败（不影响调仓）: {exc}")
 
     async def _compute_regime(self) -> int:
         """统一 regime：CSI500 vs MA250 ±3%带（与策略年线门、回测 CapitalAllocator 同源）。

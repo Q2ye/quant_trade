@@ -55,7 +55,11 @@ def test_single_member_allocation(defense, attack):
 
 
 def test_only_attack_member_is_normalized_by_capital_allocator():
-    """名义权重只给 0.1，但 CapitalAllocator 归一化 → 实得 100%（既有行为，不变）。"""
+    """名义权重只给 0.1，但 CapitalAllocator 归一化 → 实得 95%。
+
+    T6-5（8-8）行为变更：上限 0.95 现在**真的生效**。旧实现 clamp 后还会再归一，
+    单腿 1.0 会被还原成 1.0；新实现保留 0.95 + 5% 现金缓冲（单腿不满仓）。
+    """
     alloc = cw.build_default_allocation([], ["a1"])
     ca = CapitalAllocator(
         strategy_ids=["a1"],
@@ -64,7 +68,7 @@ def test_only_attack_member_is_normalized_by_capital_allocator():
         force_regime=2,
         csi500_closes={},
     )
-    assert round(ca._compute_allocation()["a1"], 6) == pytest.approx(1.0)
+    assert round(ca._compute_allocation()["a1"], 6) == pytest.approx(0.95)
 
 
 def test_both_roles_empty_yields_empty_maps():

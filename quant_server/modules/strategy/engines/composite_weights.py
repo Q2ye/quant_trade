@@ -333,3 +333,152 @@ def blend_allocation(
             o_val = 0.0
         out[sid] = (1.0 - ratio) * b_val + ratio * o_val
     return out
+
+
+# =============================================================================
+# 8-8 权重钳制：带 [lower, upper] 约束的归一化（T6-5）
+# =============================================================================
+
+WEIGHT_LOWER_BOUND: float = 0.05
+WEIGHT_UPPER_BOUND: float = 0.95
+
+# 浮点累加的允许误差：「和 = 1」与「权重恰好压在下/上界」都按这个量级判定。
+_WEIGHT_EPS: float = 1e-9
+
+
+def _resolve_bound(raw: object, default: float, what: str) -> float:
+    """解析上下界：非法 / 非有限 / ≤0 / >1 → 回落默认值 + WARNING。"""
+    try:
+        value = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        logger.warning(f"{what}={raw!r} 无法转为数值，按默认 {default} 处理")
+        return default
+    if not math.isfinite(value) or value <= 0.0 or value > 1.0:
+        logger.warning(f"{what}={raw!r} 不在 (0, 1] 内，按默认 {default} 处理")
+        return default
+    return value
+
+
+def constrained_normalize(
+    weights: Mapping[object, object],
+    *,
+    lower: float = WEIGHT_LOWER_BOUND,
+    upper: float = WEIGHT_UPPER_BOUND,
+) -> Dict[str, float]:
+    """带 `[lower, upper]` 约束的归一化（8-8：修复「钳制后再归一化」击穿下限）。
+
+    契约：
+    - 输入里 ≤0 / 不可解析的腿输出恒为 `0.0`（表达"该腿今日让位"，不抬到下限）——
+      例外：**全部腿都非正**时退化为等权均分（此时它们都拿正权重，见下条）；
+    - 值为正的腿输出落在 `[lower, upper]`；`n × lower > 1` 时下限物理不可行 →
+      返回均分 + 一条 WARNING（不再假装钳制成功）；
+    - 全部非正 → 返回等权均分（与旧行为一致），且均分同样受 `upper` 约束；
+    - 空字典 / 零腿 → 原样返回 `{}`（没有可分的对象；分配器层再按 `_strategy_ids` 兜底）；
+    - 输出之和为 1（浮点误差 ≤ 1e-9），**唯一例外**是「上界已全部顶满、无法吸收」的
+      现金缓冲情形（单腿 `{a: 1.0}` → `0.95`，和 = 0.95）。
+
+    算法（n 为正值腿数）：
+    1. `n × lower > 1` → 下限物理不可行，均分 + WARNING，直接返回；
+    2. 先按正权重比例归一，再把每条腿钳进 `[lower, upper]`；
+    3. 若总额偏离 1：多出部分按「各腿到下限的余量」比例扣回，缺的部分按「到上限的
+       空间」比例补上，最多迭代 `4n + 8` 轮；
+    4. 已无可调整腿时保留总额 + WARNING（差额作现金缓冲，例如只有一条腿时结果就是
+       `0.95` 而非 1.0）。
+
+    注意：不能「一次性把越界腿全部冻结」—— 三条腿同时越界时会把总额冻成 1.05。
+    """
+    low = _resolve_bound(lower, WEIGHT_LOWER_BOUND, "weight_lower")
+    high = _resolve_bound(upper, WEIGHT_UPPER_BOUND, "weight_upper")
+    if low > high:
+        logger.warning(
+            f"weight_lower={low} 大于 weight_upper={high}，按默认 "
+            f"{WEIGHT_LOWER_BOUND}/{WEIGHT_UPPER_BOUND} 处理"
+        )
+        low, high = WEIGHT_LOWER_BOUND, WEIGHT_UPPER_BOUND
+
+    # 评审 F5：直接迭代 `items()`，不能再"先 str(key) 再回查原 dict"——
+    # int/bool/Decimal 键会让 `weights[key]` 必然 KeyError，正值腿被静默丢弃。
+    keys: List[str] = []
+    positive: Dict[str, float] = {}
+    for raw_key, raw_value in (weights or {}).items():
+        key = str(raw_key)
+        if key not in keys:
+            keys.append(key)
+        try:
+            value = float(raw_value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            positive.pop(key, None)
+            continue
+        if math.isfinite(value) and value > 0.0:
+            positive[key] = value
+        else:
+            positive.pop(key, None)
+
+    if not keys:
+        # 零腿：没有可分的对象（评审 N2：早前会退化成 1 条腿的均分并打误导性 WARNING）。
+        return {}
+
+    if not positive:
+        # 全 0 / 全非法（但腿数 > 0）：均分（沿用旧行为，调用方依赖它避免除零）。
+        # 评审 F4：均分也必须尊重上限 —— 否则单腿 `{a: 0.0}` 会拿到 100%（破 0.95）。
+        n_all = len(keys) or 1
+        share = 1.0 / n_all
+        if share > high + _WEIGHT_EPS:
+            logger.warning(
+                f"权重全部非正：{n_all} 条腿退化为均分，但均分 {share:.4f} 超过上限 "
+                f"{high:.4f}，按上限输出（差额作现金缓冲）"
+            )
+            share = high
+        return {key: share for key in keys}
+
+    n = len(positive)
+    if n * low > 1.0 + _WEIGHT_EPS:
+        logger.warning(
+            f"权重下限不可行：{n} 条腿 × 下限 {low:.4f} = {n * low:.4f} > 1，"
+            f"退化为均分（各 {1.0 / n:.4f}）"
+        )
+        out = {key: 0.0 for key in keys}
+        for key in positive:
+            out[key] = 1.0 / n
+        return out
+
+    # 上下界同时满足的「缺陷回填」迭代：
+    # 1. 先按比例归一，再把每条腿钳进 [low, high]；
+    # 2. 若总和偏离 1：多出的部分按「各腿到下限的余量」比例扣回，缺的部分按「到上限的
+    #    空间」比例补上；重复直到总和 = 1 或没有可调整的腿。
+    # 不能「一次性把越界腿全冻结」—— 三条腿同时越界时会把总额冻成 1.05（本轮实测踩过）。
+    total = sum(positive.values())
+    shares: Dict[str, float] = {
+        key: min(high, max(low, value / total)) for key, value in positive.items()
+    }
+    for _ in range(4 * n + 8):
+        deficit = 1.0 - sum(shares.values())
+        if abs(deficit) <= _WEIGHT_EPS:
+            break
+        if deficit > 0.0:
+            room = {k: high - v for k, v in shares.items() if high - v > _WEIGHT_EPS}
+            room_sum = sum(room.values())
+            if room_sum <= _WEIGHT_EPS:
+                logger.warning(
+                    f"权重上限不可再放开：{len(shares)} 条腿已全部到 {high:.4f}，"
+                    f"总额保持 {sum(shares.values()):.4f}（差额作现金缓冲）"
+                )
+                break
+            for key, space in room.items():
+                shares[key] += deficit * space / room_sum
+        else:
+            slack = {k: v - low for k, v in shares.items() if v - low > _WEIGHT_EPS}
+            slack_sum = sum(slack.values())
+            if slack_sum <= _WEIGHT_EPS:
+                logger.warning(
+                    f"权重下限不可再压缩：{len(shares)} 条腿已全部到 {low:.4f}，"
+                    f"总额保持 {sum(shares.values()):.4f}"
+                )
+                break
+            for key, margin in slack.items():
+                shares[key] -= (-deficit) * margin / slack_sum
+
+    out: Dict[str, float] = {key: 0.0 for key in keys}
+    for key, value in shares.items():
+        out[key] = min(high, max(low, value))
+    return out

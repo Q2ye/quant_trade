@@ -142,6 +142,10 @@ _ALLOC_CFG = {
     "REGIME_BASE_ALLOCATION": {"0": {"a1": 1.0}, "1": {"a1": 1.0}, "2": {"a1": 1.0}}
 }
 
+# T6-5（8-8）行为变更：`WEIGHT_UPPER_BOUND=0.95` 现在**真的生效**（旧实现 clamp 后再归一，
+# 单腿 1.0 会被还原成 1.0）。本组只有一条腿 → 基准权重 1.0 被压到 0.95，留 5% 现金缓冲。
+_SINGLE_LEG = 0.95
+
 
 def test_rebalance_applies_constraints(monkeypatch):
     """总敞口 120% → 权重被缩放，写进 allocated_capital 的是缩放后的额度。"""
@@ -159,12 +163,14 @@ def test_rebalance_applies_constraints(monkeypatch):
 
     expected_scale = 0.95 / 1.20
     assert result["constraints"]["level"] == "derisk"
-    assert result["allocation"]["a1"] == pytest.approx(expected_scale)
-    # 100_000 × 0.7917 ≈ 79 167，而不是未约束的 100 000
+    assert result["allocation"]["a1"] == pytest.approx(_SINGLE_LEG * expected_scale)
+    # 100_000 × 0.95 × 0.7917 ≈ 75 208，而不是未约束的 100 000
     assert len(_RecordingExecService.calls) == 1
     sid, target = _RecordingExecService.calls[0]
     assert sid == "s1"
-    assert target == pytest.approx(100_000.0 * expected_scale, rel=1e-6)
+    assert target == pytest.approx(
+        100_000.0 * _SINGLE_LEG * expected_scale, rel=1e-6
+    )
 
 
 def test_rebalance_without_violation_keeps_full_capital(monkeypatch):
@@ -179,8 +185,10 @@ def test_rebalance_without_violation_keeps_full_capital(monkeypatch):
     result = _run(svc._rebalance_one_group("g1"))
 
     assert result["constraints"]["level"] == "ok"
-    assert result["allocation"]["a1"] == pytest.approx(1.0)
-    assert _RecordingExecService.calls == [("s1", pytest.approx(100_000.0))]
+    assert result["allocation"]["a1"] == pytest.approx(_SINGLE_LEG)
+    assert _RecordingExecService.calls == [
+        ("s1", pytest.approx(100_000.0 * _SINGLE_LEG))
+    ]
 
 
 def test_rebalance_drawdown_breach_halves_capital(monkeypatch):
@@ -196,8 +204,10 @@ def test_rebalance_drawdown_breach_halves_capital(monkeypatch):
 
     assert result["constraints"]["level"] == "halt"
     assert result["constraints"]["block_new_buys"] is True
-    assert result["allocation"]["a1"] == pytest.approx(0.5)
-    assert _RecordingExecService.calls == [("s1", pytest.approx(50_000.0))]
+    assert result["allocation"]["a1"] == pytest.approx(_SINGLE_LEG * 0.5)
+    assert _RecordingExecService.calls == [
+        ("s1", pytest.approx(100_000.0 * _SINGLE_LEG * 0.5))
+    ]
 
 
 def test_rebalance_thresholds_come_from_allocator_config(monkeypatch):
@@ -214,7 +224,7 @@ def test_rebalance_thresholds_come_from_allocator_config(monkeypatch):
     result = _run(svc._rebalance_one_group("g1"))
 
     assert result["constraints"]["level"] == "derisk"
-    assert result["allocation"]["a1"] == pytest.approx(0.5)
+    assert result["allocation"]["a1"] == pytest.approx(_SINGLE_LEG * 0.5)
 
 
 # =============================================================================
@@ -409,9 +419,10 @@ def test_composite_backtest_derisk_scales_order_size(monkeypatch):
     assert len(buys) == 3, "derisk 不阻断新开仓，三笔买单都应成交"
 
     q1, q2, q3 = [int(t["quantity"]) for t in buys]
-    # d1：0.4 × 100 万 → 4 万股；d2：0.4 × 60 万 → 2.4 万股
-    assert q1 == 39900 or q1 == 40000
-    assert 23000 <= q2 <= 24000
+    # d1：0.4 × 0.95 × 100 万 → 3.8 万股；d2：0.4 × 0.95 × 60 万 → 2.28 万股
+    assert q1 in (37900, 38000), f"q1={q1}"
+    # d2 的单量按「剩余现金 × 权重」而非初始权益，实测 23 500
+    assert 23000 <= q2 <= 24000, f"q2={q2}"
     # d3：缩放系数 ≈ 0.5/0.64 ≈ 0.78 → 约 1.12 万股；不缩放会是 ≈1.44 万股
     assert q3 < 13000, f"未按 risk_scale 缩放（q3={q3}）"
     assert q3 > 10000, f"缩放过头（q3={q3}）"

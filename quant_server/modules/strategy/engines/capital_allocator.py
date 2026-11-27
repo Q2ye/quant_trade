@@ -39,8 +39,11 @@ from shared.market_regime import REGIME_GATE_BAND
 from modules.strategy.engines.composite_weights import (
     LEGACY_TWO_MEMBER_ALLOCATION,
     RP_MIN_OBSERVATIONS,
+    WEIGHT_LOWER_BOUND,
+    WEIGHT_UPPER_BOUND,
     annualized_volatility,
     blend_allocation,
+    constrained_normalize,
     inverse_volatility_weights,
 )
 
@@ -285,16 +288,25 @@ class CapitalAllocator:
         P1: Regime 基准 + 风险平价混合 + clamp + 归一化。
 
         Returns:
-            {strategy_id: weight}，weights sum = 1.0
+            {strategy_id: weight}；除「上界顶满的现金缓冲」情形外和为 1.0
+            （单腿组合为 0.95，见 `composite_weights.constrained_normalize`）。
         """
         if not self._strategy_ids:
             return {}
 
         base_raw = self._base_allocation.get(self._regime)
         if base_raw is None:
-            # 未知 Regime → 均分
+            # 未知 Regime → 均分。评审 F9：均分也必须过上下界约束，
+            # 否则单腿组合会拿到 100%（与本 REQ「上限真正生效」的目标冲突）。
+            logger.warning(
+                f"CapitalAllocator: regime={self._regime} 不在 REGIME_BASE_ALLOCATION 中，"
+                f"退化为均分（仍受 {WEIGHT_LOWER_BOUND:.0%}/"
+                f"{WEIGHT_UPPER_BOUND:.0%} 约束）"
+            )
             n = len(self._strategy_ids)
-            return {sid: 1.0 / n for sid in self._strategy_ids}
+            return self._normalize_and_clamp(
+                {sid: 1.0 / n for sid in self._strategy_ids}
+            )
 
         # 过滤：仅保留配置中的 strategy_ids，对未知 ID 打 warning
         base = {}
@@ -321,27 +333,21 @@ class CapitalAllocator:
         self, weights: Dict[str, float]
     ) -> Dict[str, float]:
         """
-        归一化 + 上下界钳制 [5%, 95%]。
+        归一化 + 上下界钳制 [5%, 95%]（委托 composite_weights.constrained_normalize）。
 
-        处理两种特殊情况:
-        - 全部为 0: 均分
-        - 总和不为 1: 归一化
+        8-8（T6-5）：旧实现是「归一化 → clamp → 再归一化」，最后一步把刚钳住的下限
+        又压回 5% 以下（3 腿 `{0.01,0.01,0.98}` → `0.0476/0.0476/0.9048`）。现改为
+        `constrained_normalize` 的带约束归一化（先钳后补差，`n×5% > 100%` 时降级均分
+        并告警）。
         """
-        total = sum(weights.values())
-        if total <= 0:
-            n = len(self._strategy_ids)
-            return {sid: 1.0 / n for sid in self._strategy_ids}
-
-        clamped = {}
-        for sid, v in weights.items():
-            if v <= 0:
-                # 显式为 0（如牛市防守让位 defense:0）保持 0，不抬到钳制下限 5%
-                clamped[sid] = 0.0
-            else:
-                clamped[sid] = max(0.05, min(0.95, v / total))
-        # 再次归一化（钳制后总和可能偏离 1）
-        total2 = sum(clamped.values())
-        return {sid: v / total2 for sid, v in clamped.items()}
+        normalized = constrained_normalize(weights)
+        # 全 0 输入时旧实现按 self._strategy_ids 均分；constrained_normalize 已对传入的
+        # 键均分，这里只在键集为空时兜底，保证返回值非空（调用方按 sid 取权重）。
+        # 二轮评审 N3：兜底也必须过约束 —— 早前直接 `1.0 / n`，单腿时会返回 100%
+        # （破 0.95），与 AC-5「空输入均分同样受 upper」相矛盾。
+        if not normalized and self._strategy_ids:
+            return constrained_normalize({sid: 0.0 for sid in self._strategy_ids})
+        return normalized
 
     # =========================================================================
     # P0: RP rebalance 调度（按 rp_rebalance_freq 判定；实盘每次新建分配器使其不生效，见 T6-4.4）

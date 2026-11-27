@@ -266,7 +266,8 @@ def test_zero_weight_leg_stays_zero_under_rp():
         ca.update_volatility("attack", r)
     ca.rebalance(__import__("datetime").date(2026, 11, 27), {})
     assert ca.allocation["defense"] == 0.0
-    assert ca.allocation["attack"] == pytest.approx(1.0)
+    # T6-5（8-8）行为变更：上限 0.95 真的生效，单腿留 5% 现金（旧实现被再归一成 1.0）
+    assert ca.allocation["attack"] == pytest.approx(0.95)
 
 
 def test_rp_min_observations_param_is_respected():

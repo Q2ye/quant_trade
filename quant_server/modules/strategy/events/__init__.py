@@ -16,6 +16,7 @@ from .signal_events import (
     SignalExecutedEvent,
     SignalCancelledEvent,
 )
+from .portfolio_events import PortfolioRebalanceEvent
 
 
 __all__ = [
@@ -31,8 +32,8 @@ __all__ = [
     "StrategySignalEvent",
     "SignalExecutedEvent",
     "SignalCancelledEvent",
-    # 管理事件
-    # 组合事件 (暂未实现)
-    # "PortfolioRebalanceEvent",
+    # 组合事件
+    "PortfolioRebalanceEvent",
+    # 管理事件（未实现）
     # "PositionUpdateEvent",
 ]
