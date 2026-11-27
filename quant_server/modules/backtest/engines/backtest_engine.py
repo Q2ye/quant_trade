@@ -67,7 +67,7 @@ v1.0: 初始版本 — 同步 DataFrame 驱动回测、手动策略注册
 import logging
 from dataclasses import dataclass
 from datetime import date as _date, datetime, timedelta
-from typing import Dict, List, Any, Type
+from typing import Dict, List, Any, Tuple, Type
 
 import asyncio
 import numpy as np
@@ -405,6 +405,43 @@ def _calc_extra_metrics(result: "BacktestResult") -> Dict[str, Any]:
 # =============================================================================
 # BacktestEngine — 回测核心编排器
 # =============================================================================
+
+def _revalue_portfolio_equity(
+	broker, bar_dict: Dict[str, object], last_px: Dict[str, float]
+) -> Tuple[float, Dict[str, float]]:
+	"""按当日行情重估组合权益与持仓市值（组合层约束判定用）。
+
+	为什么不能用 `broker.get_account_snapshot()["total_assets"]` /
+	`position.market_value`：二者只在 `mark_to_market`（**当日收盘后**）刷新，
+	开盘前是 0 或上一日的值。实测反例：现金 60 万 + 未重估的 39.9 万持仓被读成
+	权益 60 万 → 假回撤 39.94% → 误熔断，且敞口算成 0%。
+
+	停牌（当日无 bar）时用 `last_px` 里**最近一次收盘价**；从未有过行情才退化
+	`avg_cost`。反过来用成本价重估浮盈持仓会凭空制造回撤 → 假熔断（评审 F1 实测
+	浮盈持仓停牌一天即触发 18.27% 回撤 → halt）。
+
+	Returns:
+		`(equity, holdings)`：`holdings` 为 `{ts_code: 市值}`；组合回测是单一 broker
+		共享持仓、无法区分腿，故调用方以 `{"_portfolio": holdings}` 传入。
+	"""
+	holdings: Dict[str, float] = {}
+	equity = float(broker.cash) + float(getattr(broker, "frozen_cash", 0.0) or 0.0)
+	for ts_code, position in broker.positions.items():
+		bar = bar_dict.get(ts_code)
+		px = float(getattr(bar, "close", 0.0) or 0.0) if bar is not None else 0.0
+		# 用 `not (px > 0)` 而不是 `px <= 0`：NaN 会让后一种写法漏过去（评审 N1），
+		# 权益变 NaN 后约束判定全部 fail-open、当日失明。
+		if not (px > 0):
+			px = float(last_px.get(ts_code, 0.0) or 0.0)
+		if not (px > 0):
+			px = float(getattr(position, "avg_cost", 0.0) or 0.0)
+		if not (px > 0):
+			px = 0.0
+		mv = float(position.quantity) * px
+		holdings[ts_code] = mv
+		equity += mv
+	return equity, holdings
+
 
 class BacktestEngine(EngineBase):
 	"""
@@ -932,6 +969,7 @@ class BacktestEngine(EngineBase):
 			BacktestBrokerConfig,
 		)
 		from modules.strategy.engines.capital_allocator import CapitalAllocator
+		from shared.portfolio.constraints import evaluate_portfolio
 
 		broker_config = BacktestBrokerConfig(
 			initial_capital=initial_capital,
@@ -1027,6 +1065,14 @@ class BacktestEngine(EngineBase):
 			int(total_days * p) for p in (0.1, 0.25, 0.5, 0.75, 0.9)
 		}
 		signal_count = 0
+		# 组合层约束（17 号 §8-6）：阈值来自 allocator_params["constraints"]，
+		# 判定与实盘共用 shared.portfolio.constraints（同一份实现，避免两套口径）
+		constraint_params = (allocator_params or {}).get("constraints")
+		equity_curve: List[float] = []
+		#: 最近一次有效收盘价（停牌日估值用，见 _revalue_portfolio_equity）
+		_last_px: Dict[str, float] = {}
+		risk_scale = 1.0
+		blocked_buy_days = 0
 
 		async for trade_date, bars in self.data_feed.iter_bars(df):
 			cancel_event = getattr(self, "_cancel_event", None)
@@ -1038,10 +1084,39 @@ class BacktestEngine(EngineBase):
 
 			broker.match_orders(trade_date, bar_dict)
 			allocator.rebalance(trade_date, bar_dict)
+
+			# 停牌/缺当日行情时的估值价：优先「最近一次收盘价」，从未有过行情才退化成本价
+			for _bar_ts, _bar_obj in bar_dict.items():
+				_bar_px = float(getattr(_bar_obj, "close", 0.0) or 0.0)
+				if _bar_px > 0:
+					_last_px[_bar_ts] = _bar_px
+
+			# ---- 组合层约束（17 号 §8-6）：用当日行情重估权益/持仓后判定，不用未来数据 ----
+			_equity_now, _holdings_now = _revalue_portfolio_equity(
+				broker, bar_dict, _last_px
+			)
+			equity_curve.append(_equity_now)
+			_verdict = evaluate_portfolio(
+				equity=_equity_now,
+				holdings_by_strategy={"_portfolio": _holdings_now},
+				nav_series=equity_curve,
+				params=constraint_params,
+			)
+			risk_scale = _verdict.scale if _verdict.breached else 1.0
+			if _verdict.breached:
+				if _verdict.block_new_buys:
+					blocked_buy_days += 1
+				logger.warning(
+					f"[组合约束] {task_id} [{trade_date}] level={_verdict.level} "
+					f"scale={_verdict.scale:.2f} 敞口={_verdict.gross_exposure:.2%} "
+					f"回撤={_verdict.drawdown:.2%} "
+					f"阻断新开仓={_verdict.block_new_buys} "
+					f"原因={'；'.join(_verdict.reasons)}"
+				)
 			# [契约] 撮合后同步 broker 现金/持仓到各策略 context（方案 B：available_cash 取当日新鲜现金，防超买）
 			for _sid in strategy_ids:
 				_aid = allocator_id_map.get(_sid, _sid)
-				_w = allocator.get_weight(_aid)
+				_w = allocator.get_weight(_aid) * risk_scale
 				manager.sync_backtest_account(
 					_sid,
 					available_cash=broker.cash * _w,
@@ -1058,7 +1133,7 @@ class BacktestEngine(EngineBase):
 				# P1-3: 信号 strategy_id 是策略名（非 UUID），需同时查 name→aid 映射
 				aid = allocator_id_map.get(sid) or name_to_aid.get(sid)
 				if sid and aid:
-					w = allocator.get_weight(aid)
+					w = allocator.get_weight(aid) * risk_scale
 					orig_w = getattr(sig, "weight", 1.0) or 1.0
 					sig.weight = orig_w * w
 					scale_stats[aid] = scale_stats.get(aid, 0) + 1
@@ -1087,6 +1162,9 @@ class BacktestEngine(EngineBase):
 					price = float(bar_dict[ts_code].close or 0.0)
 				if price <= 0:
 					continue
+				# 组合层熔断：只拦新开仓（long），平仓/止损照常执行
+				if _verdict.block_new_buys and str(direction).lower() in ("long", "buy"):
+					continue
 				sizer = select_sizer(sig)
 				current_qty = 0
 				pos = broker.positions.get(ts_code)
@@ -1114,7 +1192,7 @@ class BacktestEngine(EngineBase):
 			_snap = broker.get_account_snapshot()
 			for _sid in strategy_ids:
 				_aid = allocator_id_map.get(_sid, _sid)
-				_w = allocator.get_weight(_aid)
+				_w = allocator.get_weight(_aid) * risk_scale
 				manager.sync_backtest_account(_sid, total_assets=_snap["total_assets"] * _w)
 
 			if day_idx in progress_milestones:
@@ -1152,7 +1230,8 @@ class BacktestEngine(EngineBase):
 			f"组合回测完成: {task_id} "
 			f"收益={result.total_return:.2%} "
 			f"夏普={result.sharpe_ratio:.2f} "
-			f"回撤={result.max_drawdown:.2%}"
+			f"回撤={result.max_drawdown:.2%} "
+			f"组合层熔断天数={blocked_buy_days}"
 		)
 
 		return result

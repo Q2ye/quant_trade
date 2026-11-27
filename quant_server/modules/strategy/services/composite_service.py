@@ -23,6 +23,7 @@ from modules.strategy.engines.composite_weights import (
     scale_in_member,
     split_by_role,
 )
+from shared.portfolio.constraints import apply_scale, evaluate_portfolio
 
 logger = logging.getLogger(__name__)
 
@@ -411,6 +412,8 @@ class CompositeService:
             "new_allocation": result.get("allocation") or {},
             "capital_changes": result.get("capital_changes", []),
             "account_total": result.get("account_total", 0),
+            # 手动 rebalance 也要能看到熔断/缩放原因（评审 F9）
+            "constraints": result.get("constraints"),
         }
 
     # =========================================================================
@@ -501,6 +504,32 @@ class CompositeService:
         if account_total <= 0:
             account_total = await self._get_total_allocated(running_members)
 
+        # 4.5 组合层约束（17 号 §8-6）：总敞口 / 单标的集中度 / 回撤熔断。
+        # 与回测共用 shared.portfolio.constraints 的同一份判定；触发后权重等比缩放，
+        # 缩放留下的差额即现金缓冲（不再归一化，见 constraints 模块 docstring）。
+        constraint_params = alloc_config.get("constraints") if alloc_config else None
+        # 当日权益必须进序列：`_nav_series` 只含历史快照（快照在本次 rebalance 末尾才写），
+        # 不补当日值会让单日暴跌拖到次日才熔断，且与回测口径不一致（评审 F3）。
+        nav_series = list(await self._nav_series(group_id))
+        if account_total > 0:
+            nav_series.append(float(account_total))
+        verdict = evaluate_portfolio(
+            equity=account_total,
+            holdings_by_strategy=await self._holdings_by_strategy(
+                running_members, account_id
+            ),
+            nav_series=nav_series,
+            params=constraint_params,
+        )
+        if verdict.breached:
+            new_allocation = apply_scale(new_allocation, verdict.scale)
+            logger.warning(
+                f"[组合约束] 组合 {group_id} level={verdict.level} "
+                f"scale={verdict.scale:.2f} 敞口={verdict.gross_exposure:.2%} "
+                f"回撤={verdict.drawdown:.2%} 阻断新开仓={verdict.block_new_buys} "
+                f"原因={'；'.join(verdict.reasons)} → 缩放后 allocation={new_allocation}"
+            )
+
         # 5. 落地运行中策略 allocated_capital + 同步 context
         exec_svc = ExecutionService(self.session)
         capital_changes = []
@@ -510,14 +539,20 @@ class CompositeService:
             weight = new_allocation.get(aid, 0.0)
             # 2026-08 修复：固定 1 万最低保障对小账户超分配（2万账户防守20%被抬到1万→合计>total）。
             # 改为按账户比例的动态下限（5%，绝对下限 1000），weight=0 保持 0（牛市防守让位）。
-            if weight > 0:
-                min_cap = max(1000.0, account_total * 0.05)
-                target = max(min_cap, account_total * weight)
+            # ⚠ halt（回撤熔断）时下限会架空熔断：实测 1000 元账户 2 腿 → 每腿被抬到 1000，
+            #   合计 2000 = 账户的 2 倍、halt 意图(500)的 4 倍（评审 F2）→ 熔断日不设下限。
+            if verdict.block_new_buys:
+                min_cap = 0.0
             else:
-                target = 0.0
+                min_cap = max(1000.0, account_total * 0.05)
+            target = max(min_cap, account_total * weight) if weight > 0 else 0.0
             current = await self._get_strategy_allocated(sid)
 
-            if abs(target - current) >= 1000:
+            # halt 日即使减仓额度不足 1000 也必须落地（否则熔断只是日志）
+            write_floor = 0.0 if verdict.block_new_buys else 1000.0
+            if abs(target - current) >= write_floor and (
+                write_floor > 0 or abs(target - current) > 0
+            ):
                 await exec_svc.update_allocated_capital(sid, target)
                 if self.strategy_manager:
                     self.strategy_manager.update_strategy_capital(sid, target)
@@ -541,7 +576,8 @@ class CompositeService:
         await self.session.commit()
         logger.info(f"组合 {group_id} rebalance: regime={regime}, alloc={new_allocation}, total={account_total:,.0f}")
         return {"regime": regime, "allocation": new_allocation,
-                "account_total": account_total, "capital_changes": capital_changes}
+                "account_total": account_total, "capital_changes": capital_changes,
+                "constraints": verdict.to_dict()}
 
     async def _compute_regime(self) -> int:
         """统一 regime：CSI500 vs MA250 ±3%带（与策略年线门、回测 CapitalAllocator 同源）。
@@ -587,6 +623,55 @@ class CompositeService:
         stmt = text("SELECT allocated_capital FROM strategies WHERE id = :sid")
         row = (await self.session.execute(stmt, {"sid": sid})).first()
         return float(row[0]) if row and row[0] else 0.0
+
+    async def _holdings_by_strategy(
+        self, members: list, account_id: Optional[str] = None
+    ) -> Dict[str, Dict[str, float]]:
+        """当前持仓（按策略隔离）→ `{strategy_id: {ts_code: market_value}}`。
+
+        组合层重叠标检测的输入：`positions` 表按 `(account_id, ts_code, strategy_id)`
+        隔离（`docs/sql/create_table.sql:955`），同一票可被多腿各持一份，只有按策略
+        取明细才能识别「重叠」；单一 broker 聚合口径做不到（回测侧即如此，见 04 登记）。
+        """
+        ids = [c["strategy_id"] for c in members]
+        if not ids:
+            return {}
+        # 组合绑定单一共享账户；不过滤 account_id 时，同一策略挂多账户会把同一票的
+        # 两笔持仓互相覆盖（唯一键是 account_id+ts_code+strategy_id，评审 F11）。
+        sql = (
+            "SELECT strategy_id, ts_code, COALESCE(market_value, 0) "
+            "FROM positions WHERE strategy_id = ANY(:ids)"
+        )
+        params: Dict[str, Any] = {"ids": ids}
+        if account_id:
+            sql += " AND account_id = :aid"
+            params["aid"] = account_id
+        rows = (await self.session.execute(text(sql), params)).fetchall()
+        holdings: Dict[str, Dict[str, float]] = {}
+        for sid, ts_code, market_value in rows:
+            bucket = holdings.setdefault(sid, {})
+            bucket[ts_code] = bucket.get(ts_code, 0.0) + float(market_value or 0.0)
+        return holdings
+
+    async def _nav_series(self, group_id: str, limit: int = 250) -> List[float]:
+        """组合净值序列（升序，最多 `limit` 个快照）→ 回撤判定输入。
+
+        来源：`composite_account_snapshots.total_nav`（每次 rebalance 写一行，
+        `_write_nav_snapshot`）。此前该表无任何消费者。
+
+        窗口语义：每行对应一次 rebalance（通常是每个交易日），默认取 **250** 个快照
+        （≈1 年）。早期取 60 会让「峰值在 3 个月前」的回撤看不见，与回测传全量
+        权益曲线的口径不一致（评审 F4）。
+        """
+        rows = (await self.session.execute(
+            text(
+                "SELECT total_nav FROM composite_account_snapshots "
+                "WHERE composite_group_id = :gid AND total_nav IS NOT NULL "
+                "ORDER BY trade_date DESC LIMIT :lim"
+            ),
+            {"gid": group_id, "lim": int(limit)},
+        )).fetchall()
+        return [float(r[0]) for r in reversed(rows) if r and r[0] is not None]
 
     async def _write_nav_snapshot(self, group, account_total, regime, allocation) -> None:
         """写组合净值快照（composite_account_snapshots）。"""
