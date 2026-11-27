@@ -5,8 +5,14 @@
   "status": "DONE",
   "created": "2026-11-27",
   "updated": "2026-11-27",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "27aead2"
+  ],
+  "scope": [
+    "quant_server/shared/market_regime.py",
+    "quant_server/modules/data/services/market_state_classifier.py",
+    "quant_server/tests/shared/test_market_regime_loud.py"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-27 10:15",
