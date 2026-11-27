@@ -27,6 +27,7 @@ from modules.strategy.constants import (
 )
 from modules.strategy.models import StrategyState
 from modules.strategy.utils.env_guard import can_run_live
+from utils.core_utils.logging_utils.decision_log import decision_log_path
 from shared.database.repositories.strategy.management import (
     StrategyRepository,
     StrategyRunRepository,
@@ -280,6 +281,14 @@ class ExecutionService:
                 pass
 
             # 创建策略运行记录
+            # T7-4：把「本次运行去哪查决策日志」一并记下来。决策过程不落库
+            # （见 CLAUDE.md「日志」节），排障时只能靠日志；此前该列无人写入。
+            # 解析不到就写 NULL —— 不猜、不编路径。
+            try:
+                log_path = decision_log_path()
+            except Exception as exc:  # 红线：日志路径问题不得阻断启动
+                log_path = None
+                logger.warning(f"解析决策日志路径失败（不影响启动）: {exc}")
             run_data = {
                 "strategy_id": strategy_id,
                 "run_mode": run_mode.value,
@@ -289,8 +298,16 @@ class ExecutionService:
                 "status": "running",
                 "started_at": datetime.now(),
                 "strategy_version_id": strategy_version_id,
+                "log_path": log_path,
             }
             run_record = await self.strategy_run_repo.create(run_data)
+            if log_path:
+                logger.info(f"策略 {strategy_id} 运行记录已关联决策日志: {log_path}")
+            else:
+                logger.info(
+                    f"策略 {strategy_id} 运行记录未关联决策日志"
+                    "（决策日志 handler 未就绪或非文件型）"
+                )
 
             # v3.3: 实盘启动前校验回测验证状态（仅告警，不阻塞）
             if run_mode == RunMode.LIVE and strategy.status not in (

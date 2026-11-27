@@ -328,6 +328,38 @@ class StructuredLogger:
             handler = self._handlers.pop(name)
             self._logger.removeHandler(handler)
 
+    def get_handler_base_filename(self, name: str) -> Optional[str]:
+        """按名称返回已注册**文件型**处理器的文件路径；其余情形返回 None。
+
+        只读快照，**不返回 handler 对象本身** —— 返回可变 handler 等于把
+        `setLevel` / `addFilter` 的开关交给调用方（会改全局日志行为），
+        故这里只把「文件在哪」这一条信息摘出来。
+
+        用途（T7-4）：`main.py` 以 `add_handler("decision", ...)` 注册实盘决策日志，
+        上层要把「本次运行去哪查日志」写进 `strategy_runs.log_path`，需要这个路径。
+
+        返回 None 的情形：未注册该名 / 非文件型（控制台 handler 无 `baseFilename`）/
+        路径为空 / 类型不是 str 或 os.PathLike（bytes 也拒）/ 属性访问抛错 /
+        `__fspath__` 抛错 / **`__fspath__` 返回 bytes**（`os.fspath` 会合法地放行
+        bytes，故对结果再做一次 `str` 校验，保证返回值只可能是 `str`）。
+        """
+        handler = self._handlers.get(name)
+        if handler is None:
+            return None
+        try:
+            base = getattr(handler, "baseFilename", None)
+        except Exception:
+            return None
+        if not isinstance(base, (str, os.PathLike)):
+            return None
+        try:
+            path = os.fspath(base)
+        except Exception:
+            return None
+        if not isinstance(path, str) or not path:
+            return None
+        return path
+
     def add_filter(self, filter_func: Callable[[LogRecord], bool]):
         """添加日志过滤器"""
         self._filters.append(filter_func)

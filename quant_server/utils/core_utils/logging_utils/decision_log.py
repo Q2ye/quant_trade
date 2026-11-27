@@ -39,6 +39,10 @@ DB 只记「决策**结果**」（`signals` / `positions` / `orders` / `account_
 """
 import contextvars
 import logging
+import os
+from typing import Optional
+
+from utils.core_utils.logging_utils.structured_logger import get_logger
 
 #: 实盘/模拟盘驱动期间为 True；回测路径不设置 → 天然排除
 live_decision_ctx: contextvars.ContextVar = contextvars.ContextVar(
@@ -47,6 +51,42 @@ live_decision_ctx: contextvars.ContextVar = contextvars.ContextVar(
 
 #: 决策日志只收「策略层」日志（其余如数据同步/引擎调度不进，避免噪音）
 STRATEGY_LOGGER_PREFIX = "modules.strategy"
+
+#: `main.py` 注册决策日志 handler 用的名字（`root_logger.add_handler("decision", ...)`）
+DECISION_HANDLER_NAME = "decision"
+
+
+def decision_log_path() -> Optional[str]:
+    """返回实盘决策日志的绝对路径；解析失败返回 None（不抛异常）。
+
+    解析链：root ``StructuredLogger`` 的 ``"decision"`` handler → ``baseFilename``
+    → ``os.path.abspath()``。
+
+    返回 None 的情形：日志系统未初始化 / 未注册决策 handler / handler 没有
+    ``baseFilename``（例如控制台 handler）/ 路径为空或类型不符（bytes 亦拒，
+    含 ``__fspath__`` 返回 bytes 的情形）/ 属性访问抛错 / ``__fspath__`` 抛错。
+    **返回值只可能是 ``str`` 或 ``None``**（本函数对上游结果再做一次 ``str`` 校验）。
+    **本函数自身不抛出** —— 调用方（策略启动链路）另外还有一层 try/except，
+    双重保险不因运维元数据失败而中断。
+
+    ⚠️ 副作用边界：首次调用会在日志系统未初始化时创建 root ``StructuredLogger``，
+    这会把 root logger 的 level 置为 INFO（构造函数行为）。生产路径上 ``main.py``
+    先初始化日志、后启动策略，故不受影响；独立脚本调用需知悉。
+
+    ⚠️ 语义边界：决策日志是**全局一路**文件（按月轮转），不是「每次运行一个文件」。
+    返回的是**启动时**解析到的当前文件名；跨月后历史片段在
+    ``logs/archive/decisions/YYYY-MM.log.gz``。
+    """
+    try:
+        base = get_logger("").get_handler_base_filename(DECISION_HANDLER_NAME)
+    except Exception:
+        return None
+    if not isinstance(base, str) or not base:
+        return None
+    try:
+        return os.path.abspath(base)
+    except Exception:
+        return None
 
 
 class LiveDecisionFilter(logging.Filter):

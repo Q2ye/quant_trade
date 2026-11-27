@@ -765,7 +765,7 @@ COMMENT ON COLUMN strategy_runs.strategy_id IS '外键，关联策略ID';
 COMMENT ON COLUMN strategy_runs.started_at IS '策略启动时间';
 COMMENT ON COLUMN strategy_runs.stopped_at IS '策略停止时间';
 COMMENT ON COLUMN strategy_runs.status IS '运行结果状态：completed, stopped, error';
-COMMENT ON COLUMN strategy_runs.log_path IS '本次运行日志文件存储路径';
+COMMENT ON COLUMN strategy_runs.log_path IS '运行时关联的实盘决策日志绝对路径（启动时从日志 handler 解析；该文件按月轮转，历史片段取 logs/archive/decisions/YYYY-MM.log.gz；解析不到为 NULL）';
 
 -- 策略版本管理表
 -- ⚠️ 2026-09-19 移到了 `strategies` **之前**创建（见「1.4 策略管理模块」开头）。
