@@ -5,8 +5,18 @@
   "status": "DONE",
   "created": "2026-11-27",
   "updated": "2026-11-27",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "22103dd"
+  ],
+  "scope": [
+    "quant_server/modules/risk/engines/risk_engine.py",
+    "quant_server/modules/monitor/alerters/wechat_alerter.py",
+    "quant_server/modules/strategy/__init__.py",
+    "quant_server/.env.example",
+    "quant_server/tests/modules/test_risk/",
+    "quant_server/tests/modules/test_monitor/",
+    "quant_server/tests/modules/test_strategy/"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-27 09:53",
