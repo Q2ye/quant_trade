@@ -5,7 +5,9 @@
   "status": "DONE",
   "created": "2026-11-27",
   "updated": "2026-11-28",
-  "commits": [],
+  "commits": [
+    "ba8bd7a"
+  ],
   "scope": [
     "docs/review/19-实盘信号价冻结成因归因-2026-11.md",
     "docs/review/18-二期可执行任务清单-2026-11.md",
