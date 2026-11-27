@@ -6,7 +6,8 @@
   "created": "2026-11-27",
   "updated": "2026-11-27",
   "commits": [
-    "27aead2"
+    "27aead2",
+    "1666163"
   ],
   "scope": [
     "quant_server/shared/market_regime.py",
