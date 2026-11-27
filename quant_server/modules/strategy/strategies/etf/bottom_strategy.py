@@ -373,6 +373,11 @@ class LightGBMBottomStrategy(BaseStrategy):
                     skip_bar += 1; continue
                 self._p4_buffer[ts_code] = {
                     "proba": proba, "signal_low": low, "weight": weight,
+                    # [T8-3 / 7-4] 补齐信号日与候选 id：确认入口的严格 T+1 守卫读
+                    # `signal_date`（缺失即整段跳过）→ 重建日恰好等于当日 bar 日期时，
+                    # 此前会拿「当日收盘」比「信号日 low」同日确认，价格相等则误判恒等拒绝。
+                    "signal_date": yesterday.isoformat(),
+                    "signal_id": None,
                 }
                 restored += 1
 
