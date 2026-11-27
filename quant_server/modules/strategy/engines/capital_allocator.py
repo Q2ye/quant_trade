@@ -35,6 +35,8 @@ import numpy as np
 
 from shared.market_regime import REGIME_GATE_BAND
 
+from modules.strategy.engines.composite_weights import LEGACY_TWO_MEMBER_ALLOCATION
+
 logger = logging.getLogger(__name__)
 
 
@@ -56,10 +58,12 @@ class CapitalAllocator:
     # Regime → strategy_id → 基准权重
     # strategy_id 映射: etf_bottom=ETF底部策略, stock_low_high=低吸轮动策略
     # ------------------------------------------------------------------
+    # 单一来源：`modules/strategy/engines/composite_weights.py`（T6-2 组合公共化）。
+    # 注意这是 **legacy 两成员口径**，仅作"allocator_id 与配置完全对不上"时的兜底常量；
+    # 真实组合/回测一律由 `build_default_allocation()` 按角色生成并写入 allocator_config。
     REGIME_BASE_ALLOCATION: Dict[int, Dict[str, float]] = {
-        0: {"etf_bottom": 0.8, "stock_low_high": 0.2},   # BEAR:  防御为主
-        1: {"etf_bottom": 0.5, "stock_low_high": 0.5},   # RANGE: 均衡
-        2: {"etf_bottom": 0.2, "stock_low_high": 0.8},   # BULL:  进攻为主
+        int(regime): dict(weights)
+        for regime, weights in LEGACY_TWO_MEMBER_ALLOCATION.items()
     }
 
     # ------------------------------------------------------------------

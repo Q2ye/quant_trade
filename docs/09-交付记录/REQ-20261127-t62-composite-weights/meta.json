@@ -1,0 +1,42 @@
+{
+  "req": "REQ-20261127-t62-composite-weights",
+  "title": "8-1 组合权重口径公共化（T6-2）",
+  "tier": "T2",
+  "status": "DONE",
+  "created": "2026-11-27",
+  "updated": "2026-11-27",
+  "commits": [
+    "<PENDING>"
+  ],
+  "scope": [
+    "quant_server/modules/strategy/engines/composite_weights.py",
+    "quant_server/modules/strategy/engines/capital_allocator.py",
+    "quant_server/modules/strategy/services/composite_service.py",
+    "quant_server/modules/backtest/services/backtest_service.py",
+    "quant_server/scripts/ops/setup_composite.py",
+    "quant_server/scripts/ops/add_strategy_to_composite.py",
+    "quant_server/tests/modules/test_strategy/test_composite_weights.py"
+  ],
+  "approvals": {
+    "S1": {
+      "at": "2026-11-27 10:45",
+      "note": "用户 m01561 授权完整权限、代批"
+    },
+    "S2": {
+      "at": "2026-11-27 10:45",
+      "note": "用户 m01561 授权完整权限、代批"
+    },
+    "S3": {
+      "at": "2026-11-27 10:45",
+      "note": "用户 m01561 授权完整权限、代批"
+    },
+    "S4": {
+      "at": "2026-11-27 11:12",
+      "note": "用户 m01561 授权完整权限、代批（独立评审 t62-reviewer 有条件通过，C1–C4 已闭环）"
+    },
+    "S5": {
+      "at": "2026-11-27 11:12",
+      "note": "用户 m01561 授权完整权限、代批：裁定通过（第一轮有条件通过 → C1–C4 已完成）"
+    }
+  }
+}

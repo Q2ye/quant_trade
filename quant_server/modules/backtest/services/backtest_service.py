@@ -87,6 +87,11 @@ from modules.backtest.engines.optimization_engine import OptimizationEngine
 # ---------------------------------------------------------------------------
 from modules.data.services.market_service import MarketDataService
 from modules.strategy.constants import RunMode, StrategyType
+from modules.strategy.engines.composite_weights import (
+    build_default_allocation,
+    looks_defensive,
+    split_by_role,
+)
 # ---------------------------------------------------------------------------
 # 策略模块导入 — 策略管理、注册、上下文
 # ---------------------------------------------------------------------------
@@ -603,23 +608,13 @@ class BacktestService:
 		1(RANGE) 0.2/0.8；2(BULL) 防守0/进攻1。
 		key 用 allocator_id（与 CapitalAllocator 查表一致，避免 fallback 等权）。
 		"""
-		defense_ids, attack_ids = [], []
-		for cfg in configs:
-			if await self._is_defense_strategy(cfg["strategy_id"]):
-				defense_ids.append(cfg["allocator_id"])
-			else:
-				attack_ids.append(cfg["allocator_id"])
-
-		base: Dict[int, Dict[str, float]] = {}
-		# 优化 2026-08：熊市 7.1 年线门空仓→防守90%；震荡 7.1 动量主场→7.1 80%
-		for regime, (d_w, a_w) in ((0, (0.9, 0.1)), (1, (0.2, 0.8)), (2, (0.0, 1.0))):
-			alloc: Dict[str, float] = {}
-			if defense_ids:
-				alloc[defense_ids[0]] = round(d_w / len(defense_ids), 4)
-			if attack_ids:
-				alloc[attack_ids[0]] = round(a_w / len(attack_ids), 4)
-			base[regime] = alloc
-		return {"REGIME_BASE_ALLOCATION": base}
+		members = [
+			(cfg["allocator_id"], await self._is_defense_strategy(cfg["strategy_id"]))
+			for cfg in configs
+		]
+		defense_ids, attack_ids = split_by_role(members)
+		# 口径与实盘组合共用 composite_weights（T6-2）；同角色多成员均分。
+		return {"REGIME_BASE_ALLOCATION": build_default_allocation(defense_ids, attack_ids)}
 
 	async def _is_defense_strategy(self, sid: str) -> bool:
 		"""按策略类名/名称判断是否为防守策略（ETF底部等）。"""
@@ -627,11 +622,9 @@ class BacktestService:
 			strategy = await self.strategy_repo.get_by_id(sid)
 			if not strategy:
 				return False
-			marker = "{} {}".format(
-				getattr(strategy, "class_name", "") or "",
-				getattr(strategy, "name", "") or "",
+			return looks_defensive(
+				getattr(strategy, "class_name", ""), getattr(strategy, "name", "")
 			)
-			return any(k in marker for k in ("Bottom", "bottom", "防守", "底部"))
 		except Exception:
 			return False
 

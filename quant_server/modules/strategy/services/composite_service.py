@@ -17,6 +17,12 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from modules.strategy.engines.capital_allocator import CapitalAllocator
+from modules.strategy.engines.composite_weights import (
+    default_allocator_params,
+    looks_defensive,
+    scale_in_member,
+    split_by_role,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -98,27 +104,20 @@ class CompositeService:
         权重：熊 防守0.9/进攻0.1（进攻熊市空仓）、震 0.2/0.8（进攻动量主场）、牛 0/1。
         key 用 allocator_id（与 CapitalAllocator 查表一致，避免等权 fallback）。
         """
-        defense_ids, attack_ids = [], []
-        for cfg in strategy_ids:
-            if await self._is_defense_strategy(cfg["strategy_id"]):
-                defense_ids.append(cfg["allocator_id"])
-            else:
-                attack_ids.append(cfg["allocator_id"])
+        members = [
+            (cfg["allocator_id"], await self._is_defense_strategy(cfg["strategy_id"]))
+            for cfg in strategy_ids
+        ]
+        defense_ids, attack_ids = split_by_role(members)
+        # 口径统一定义在 composite_weights（T6-2）；同角色多成员均分。
+        return default_allocator_params(defense_ids, attack_ids)
 
-        base = {}
-        for regime, (d_w, a_w) in ((0, (0.9, 0.1)), (1, (0.2, 0.8)), (2, (0.0, 1.0))):
-            alloc = {}
-            if defense_ids:
-                alloc[defense_ids[0]] = d_w
-            if attack_ids:
-                alloc[attack_ids[0]] = a_w
-            base[regime] = alloc
-        return {
-            "REGIME_BASE_ALLOCATION": base,
-            "risk_parity_enabled": False,
-            "rp_blend_strength": 0.3,
-            "rp_rebalance_freq": "monthly",
-        }
+    @staticmethod
+    def _scale_in_member(
+        base: dict, allocator_id: str, weights: tuple
+    ) -> dict:
+        """加成员时的权重重缩放（唯一接线点，供单测 spy 断言真的委托）。"""
+        return scale_in_member(base, allocator_id, weights)
 
     async def _is_defense_strategy(self, sid: str) -> bool:
         """按策略类名/名称判断是否为防守策略（ETF底部等）。"""
@@ -127,8 +126,7 @@ class CompositeService:
             row = (await self.session.execute(stmt, {"sid": sid})).first()
             if not row:
                 return False
-            marker = "{} {}".format(row[0] or "", row[1] or "")
-            return any(k in marker for k in ("Bottom", "bottom", "防守", "底部"))
+            return looks_defensive(row[0], row[1])
         except Exception:
             return False
 
@@ -217,17 +215,8 @@ class CompositeService:
         alloc_config = dict(group.get("allocator_config") or {})
         base = dict(alloc_config.get("REGIME_BASE_ALLOCATION") or {})
 
-        # 权重缩放：新权重加入，旧权重按比例缩放，使三档各自总和 = 1
-        new_weights = {"0": float(w0), "1": float(w1), "2": float(w2)}
-        for regime in ("0", "1", "2"):
-            old_map = dict(base.get(regime) or {})
-            old_total = sum(float(v) for v in old_map.values())
-            nw = new_weights[regime]
-            if old_total > 0 and (old_total + nw) > 1.0:
-                scale = (1.0 - nw) / old_total
-                old_map = {k: round(float(v) * scale, 4) for k, v in old_map.items()}
-            old_map[aid] = nw
-            base[regime] = old_map
+        # 权重缩放口径统一在 composite_weights（T6-2），与 ops 脚本同一份实现。
+        base = self._scale_in_member(base, aid, (w0, w1, w2))
         alloc_config["REGIME_BASE_ALLOCATION"] = base
 
         strategy_ids.append({"strategy_id": strategy_id, "allocator_id": aid})

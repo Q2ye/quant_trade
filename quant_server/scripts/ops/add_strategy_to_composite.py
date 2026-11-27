@@ -17,8 +17,31 @@
 import argparse
 import json
 from datetime import datetime
+from typing import Dict, Mapping, Tuple
 
 import psycopg2
+
+from modules.strategy.engines.composite_weights import scale_in_member
+
+
+def build_member_update(
+    alloc_config: Mapping[str, object],
+    allocator_id: str,
+    weights: Tuple[float, float, float],
+) -> Dict[str, object]:
+    """把新成员并入 `allocator_config`（纯函数，供单测与 `main()` 共用）。
+
+    ⚠ 本函数就是 ops 脚本与 `CompositeService.add_strategy` 的**唯一**缩放接线点：
+    如果有人把 `scale_in_member` 换回内联手写，`tests/modules/test_strategy/test_composite_weights.py`
+    的 `test_ops_add_member_delegates_to_shared_scaler` 会转红。
+    """
+    merged: Dict[str, object] = dict(alloc_config or {})
+    merged["REGIME_BASE_ALLOCATION"] = scale_in_member(
+        merged.get("REGIME_BASE_ALLOCATION") or {},  # type: ignore[arg-type]
+        allocator_id,
+        weights,
+    )
+    return merged
 
 
 def _db_config(env: str) -> dict:
@@ -85,18 +108,10 @@ def main() -> None:
         return
 
     # 3. 新权重（保留旧权重，归一化新权重）
-    base = alloc_config.get("REGIME_BASE_ALLOCATION") or {}
-    new_weights = {"0": args.w0, "1": args.w1, "2": args.w2}
-    # 旧权重按比例缩放，使新旧总和 = 1
-    for regime in ("0", "1", "2"):
-        old_map = base.get(regime) or {}
-        old_total = sum(float(v) for v in old_map.values())
-        new_w = new_weights[regime]
-        if old_total > 0 and (old_total + new_w) > 1.0:
-            scale = (1.0 - new_w) / old_total
-            base[regime] = {k: round(float(v) * scale, 4) for k, v in old_map.items()}
-        base[regime][args.allocator] = new_w
-    alloc_config["REGIME_BASE_ALLOCATION"] = base
+    # 重缩放口径与 CompositeService.add_strategy 共用同一份实现（T6-2）。
+    alloc_config = build_member_update(
+        alloc_config, args.allocator, (args.w0, args.w1, args.w2)
+    )
 
     # 4. 更新组合
     strategy_ids.append({"strategy_id": args.strategy, "allocator_id": args.allocator})

@@ -17,6 +17,11 @@ from datetime import datetime
 
 import psycopg2
 
+from modules.strategy.engines.composite_weights import (
+    DEFAULT_RP_PARAMS,
+    LEGACY_TWO_MEMBER_ALLOCATION,
+)
+
 
 def _parse_env_args() -> str:
     ap = argparse.ArgumentParser(description="实盘组合初始化")
@@ -67,10 +72,11 @@ STRATEGIES = [
 # 若想用新账户/合并资金，改这里并在账户层面合并余额。
 SHARED_ACCOUNT_ID = "84d81a14-5f0f-4741-b868-92961863ac3a"
 
+# 权重口径的唯一定义在 modules/strategy/engines/composite_weights.py（T6-2 组合公共化）。
+# 本脚本是**一次性历史初始化**（两成员 etf_bottom / stock_low_high），故沿用 legacy 口径；
+# 新组合请用 CompositeService.create_group（按角色生成）。
 REGIME_BASE_ALLOCATION = {
-    "0": {"etf_bottom": 0.8, "stock_low_high": 0.2},  # 熊市防御
-    "1": {"etf_bottom": 0.5, "stock_low_high": 0.5},  # 震荡均衡
-    "2": {"etf_bottom": 0.2, "stock_low_high": 0.8},  # 牛市进攻
+    regime: dict(weights) for regime, weights in LEGACY_TWO_MEMBER_ALLOCATION.items()
 }
 
 
@@ -108,9 +114,7 @@ def main() -> None:
         gid = str(uuid.uuid4())
         alloc_config = {
             "REGIME_BASE_ALLOCATION": REGIME_BASE_ALLOCATION,
-            "risk_parity_enabled": False,
-            "rp_blend_strength": 0.3,
-            "rp_rebalance_freq": "monthly",
+            **DEFAULT_RP_PARAMS,
         }
         cur.execute(
             """
