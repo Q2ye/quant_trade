@@ -5,8 +5,18 @@
   "status": "DONE",
   "created": "2026-11-27",
   "updated": "2026-11-27",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "6707052"
+  ],
+  "scope": [
+    "quant_server/modules/strategy/engines/composite_weights.py",
+    "quant_server/modules/strategy/engines/capital_allocator.py",
+    "quant_server/modules/strategy/services/composite_service.py",
+    "quant_server/tests/modules/test_strategy/test_risk_parity.py",
+    "quant_server/tests/modules/test_strategy/test_composite_rp_wiring.py",
+    "docs/01-业务设计/Regime路由组合策略设计方案.md",
+    "docs/review/18-二期可执行任务清单-2026-11.md"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-27 12:25",
