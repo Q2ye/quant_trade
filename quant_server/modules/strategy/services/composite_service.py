@@ -27,6 +27,24 @@ from shared.portfolio.constraints import apply_scale, evaluate_portfolio
 
 logger = logging.getLogger(__name__)
 
+#: 开关类配置的真值解析用词（JSONB 里常见 `"false"` 字符串，直接用 `if` 会当成真）。
+_TRUTHY_WORDS = ("1", "true", "yes", "on", "y", "t")
+
+
+def _truthy(raw: object) -> bool:
+    """把 JSONB 里的开关值解析成 bool（`"false"` / `"0"` / `None` / `0` → False）。
+
+    语义（有意非对称，评审 F22）：字符串只有 `_TRUTHY_WORDS` 白名单为真
+    （`"false"` / `"0"` / `"2"` 均为假）；数值非 0 即真（`1` / `2` → 真）。
+    """
+    if isinstance(raw, bool):
+        return raw
+    if raw is None:
+        return False
+    if isinstance(raw, (int, float)):
+        return raw != 0
+    return str(raw).strip().lower() in _TRUTHY_WORDS
+
 
 class CompositeService:
     """组合实盘服务"""
@@ -495,6 +513,24 @@ class CompositeService:
             allocator_params=alloc_config,
             force_regime=regime,
         )
+        # 3.5 风险平价喂数（17 号 §8-5 / T6-4）：只在开启时查库，关闭时零 SQL、输出逐位不变。
+        # 分配器本身不查库（决策 D3），喂数由调用方负责；样本不足的腿由分配器内部退回基准。
+        # 喂数失败（DB 抖动等）**只降级不抛错**：本条 rebalance 按基准权重继续走，
+        # 否则整组当日权重都不落地（评审 F1，01 红线 / 02 §风险）。
+        if _truthy(alloc_config.get("risk_parity_enabled")):
+            try:
+                # 窗口长度以分配器归一后的值为准（配置里的字符串/负数已在构造时纠偏）
+                lookback = int(allocator._vol_lookback)
+                returns_by_leg = await self._recent_strategy_returns(
+                    running_members, lookback
+                )
+                for leg_id, returns in returns_by_leg.items():
+                    for daily_return in returns:
+                        allocator.update_volatility(leg_id, daily_return)
+            except Exception as exc:  # noqa: BLE001 —— 降级路径，不能让 rebalance 抛
+                logger.warning(
+                    f"[风险平价] 组合 {group_id} 喂数失败，本轮退回 Regime 基准权重: {exc}"
+                )
         allocator.rebalance(date.today(), {})
         new_allocation = allocator.allocation
 
@@ -652,6 +688,46 @@ class CompositeService:
             bucket = holdings.setdefault(sid, {})
             bucket[ts_code] = bucket.get(ts_code, 0.0) + float(market_value or 0.0)
         return holdings
+
+    async def _recent_strategy_returns(
+        self, members: List[Dict[str, Any]], days: int = 60
+    ) -> Dict[str, List[float]]:
+        """各腿最近 `days` 个交易日的日收益（升序）→ 风险平价的波动率输入。
+
+        来源：`strategy_daily_performance.daily_return`（决策 D5）。限行在服务端做
+        （窗口函数 ROW_NUMBER，决策 D6），避免把整段历史拉到进程里再切。
+
+        返回键是 **allocator_id**（与 `CapitalAllocator` 的键一致），不是 strategy_id；
+        某腿查不到数据就不出现在返回值里（交由分配器退回基准，决策 D4）。
+        """
+        if not members:
+            return {}
+
+        sid_to_leg = {c["strategy_id"]: c["allocator_id"] for c in members}
+        ids = list(sid_to_leg)
+        sql = text(
+            "WITH ranked AS ("
+            "  SELECT strategy_id, trade_date, daily_return,"
+            "         ROW_NUMBER() OVER ("
+            "           PARTITION BY strategy_id ORDER BY trade_date DESC"
+            "         ) AS rn"
+            "  FROM strategy_daily_performance"
+            "  WHERE strategy_id = ANY(:ids) AND daily_return IS NOT NULL"
+            ") "
+            "SELECT strategy_id, daily_return FROM ranked "
+            "WHERE rn <= :lim ORDER BY strategy_id, rn DESC"
+        )
+        rows = (await self.session.execute(
+            sql, {"ids": ids, "lim": int(days)}
+        )).fetchall()
+
+        out: Dict[str, List[float]] = {}
+        for strategy_id, daily_return in rows:
+            leg_id = sid_to_leg.get(strategy_id)
+            if leg_id is None or daily_return is None:
+                continue
+            out.setdefault(leg_id, []).append(float(daily_return))
+        return out
 
     async def _nav_series(self, group_id: str, limit: int = 250) -> List[float]:
         """组合净值序列（升序，最多 `limit` 个快照）→ 回撤判定输入。

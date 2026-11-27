@@ -32,8 +32,11 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+logger = logging.getLogger(__name__)
 
 # =============================================================================
 # 口径一：legacy 两成员（历史，不再用于新流程）
@@ -195,3 +198,138 @@ def total_weight(allocation: Mapping[object, Mapping[str, object]], regime: int)
     """
     alloc = (allocation.get(regime) or allocation.get(str(regime)) or {})  # type: ignore[arg-type]
     return round(sum(float(v) for v in dict(alloc).values()), _ROUND)
+
+
+# =============================================================================
+# 风险平价覆盖层（8-5 / T6-4）：逆波动率
+# =============================================================================
+#
+# 体系定位：本系统是「择时 + 集中 + 高赔率」（`docs/00-核心策略体系/00-总览架构/执行框架设计.md`
+# 明确不学机构式风险平价分散），所以风险平价只做**微调覆盖层**：
+# 以 Regime 固定权重为基准，按 `rp_blend_strength` 掺入逆波动率权重，默认强度 0.3、默认关闭。
+
+#: 波动率最少样本数（交易日）。样本不足就**不猜**——4 个点算出来的年化波动率会
+#: 把"没数据"伪装成"低波动"，在逆波动率里变成极端权重（决策 D4）。
+RP_MIN_OBSERVATIONS: int = 20
+
+#: 日收益 → 年化的交易日数，与 `strategy_daily_performance.annual_volatility` 口径一致。
+TRADING_DAYS_PER_YEAR: int = 252
+
+
+def annualized_volatility(
+    returns: Iterable[object],
+    *,
+    min_observations: int = RP_MIN_OBSERVATIONS,
+) -> Optional[float]:
+    """日收益序列 → 年化波动率（`std(ddof=1) × √252`）。
+
+    - 非数值 / NaN / inf 样本先剔除，**剔除后**再判样本数；
+    - 样本数 < `min_observations` → `None`（视为无有效波动率）；
+    - 结果非有限或 `<= 0` → `None`。
+    """
+    vals: List[float] = []
+    for item in returns or ():
+        try:
+            num = float(item)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(num):
+            vals.append(num)
+    need = max(2, int(min_observations))
+    if len(vals) < need:
+        return None
+    mean = sum(vals) / len(vals)
+    var = sum((v - mean) ** 2 for v in vals) / (len(vals) - 1)
+    vol = math.sqrt(var * TRADING_DAYS_PER_YEAR)
+    if not math.isfinite(vol) or vol <= 0:
+        return None
+    return vol
+
+
+def _as_positive_float(raw: object, default: float, what: str) -> float:
+    """配置项的「正浮点」解析：非法 / 非有限 / ≤0 → 默认值 + WARNING（不抛）。"""
+    try:
+        value = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        logger.warning(f"{what}={raw!r} 无法转为数值，按默认 {default} 处理")
+        return default
+    if not math.isfinite(value) or value <= 0:
+        logger.warning(f"{what}={raw!r} 非正数或非有限值，按默认 {default} 处理")
+        return default
+    return value
+
+
+def inverse_volatility_weights(
+    vols: Mapping[str, object],
+    *,
+    vol_floor: float = 0.01,
+    vol_cap: float = 2.0,
+) -> Dict[str, float]:
+    """逆波动率权重 `w_i ∝ 1/σ_i`（σ 先钳制到 `[vol_floor, vol_cap]`）。
+
+    只收**有限且 > 0** 的波动率；一个合法值都没有 → 返回 `{}`（由调用方退回基准权重）。
+    调用方必须自己决定"缺波动率的腿"怎么处理：本函数不替它猜。
+    """
+    floor = _as_positive_float(vol_floor, 0.01, "vol_floor")
+    cap = _as_positive_float(vol_cap, 2.0, "vol_cap")
+    cap = max(cap, floor)
+
+    inv: Dict[str, float] = {}
+    for sid, raw in dict(vols or {}).items():
+        try:
+            vol = float(raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(vol) or vol <= 0:
+            continue
+        inv[str(sid)] = 1.0 / min(max(vol, floor), cap)
+
+    total = sum(inv.values())
+    if total <= 0:
+        return {}
+    return {sid: weight / total for sid, weight in inv.items()}
+
+
+def blend_allocation(
+    base: Mapping[str, object],
+    overlay: Mapping[str, object],
+    *,
+    strength: float = 0.3,
+) -> Dict[str, float]:
+    """`(1-s)×base + s×overlay` 逐键混合；**不做归一化**（归一交给 `_normalize_and_clamp`）。
+
+    键集合 = `base ∪ overlay`；`overlay` 里没有的键按 0 处理，所以"缺失的腿"只会保留
+    基准权重的一部分（被 `strength` 稀释），不会被无中生有地分配。
+    非法 `strength` → 用 0.0（退化为纯基准）并 WARNING。
+    """
+    try:
+        ratio = float(strength)
+    except (TypeError, ValueError):
+        logger.warning(f"rp_blend_strength={strength!r} 无法转为数值，按 0.0 处理")
+        ratio = 0.0
+    if not math.isfinite(ratio):
+        logger.warning(f"rp_blend_strength={strength!r} 非有限值，按 0.0 处理")
+        ratio = 0.0
+    if ratio < 0.0 or ratio > 1.0:
+        logger.warning(f"rp_blend_strength={strength!r} 不在 [0, 1] 内，按边界值处理")
+        ratio = min(1.0, max(0.0, ratio))
+
+    keys: List[str] = [str(k) for k in (base or {})]
+    for key in overlay or {}:
+        if str(key) not in keys:
+            keys.append(str(key))
+
+    out: Dict[str, float] = {}
+    for sid in keys:
+        b_raw = (base or {}).get(sid, (base or {}).get(str(sid), 0.0))  # type: ignore[union-attr]
+        o_raw = (overlay or {}).get(sid, (overlay or {}).get(str(sid), 0.0))  # type: ignore[union-attr]
+        try:
+            b_val = float(b_raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            b_val = 0.0
+        try:
+            o_val = float(o_raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            o_val = 0.0
+        out[sid] = (1.0 - ratio) * b_val + ratio * o_val
+    return out

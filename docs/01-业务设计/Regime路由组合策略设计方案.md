@@ -88,15 +88,24 @@ w_etf   = (1 / σ_etf)   / (1/σ_etf + 1/σ_stock)
 w_stock = (1 / σ_stock) / (1/σ_etf + 1/σ_stock)
 ```
 
-**波动率数据源**（优先级从高到低）：
+**波动率数据源（已实现口径，2026-11 T6-4 落地）**：
 
-| 优先级 | 来源 | 说明 |
+| 状态 | 来源 | 说明 |
 |--------|------|------|
-| P1 | bar_dict 实时计算 | ETF 池等权日收益 / 全市场等权日收益 → 滚动 60d std → 年化。零外部依赖，回测实盘一致 |
-| P2 | `factor_data` 表 `VOLATILITY_3M` | 预计算因子，适合不想维护滚动缓冲区的场景 |
-| P3 | 策略自身日度绩效 | `strategy_daily_performance` 表，仅实盘可用，回测期间尚未写入 |
+| ✅ 已实现 | **策略自身日度绩效** | `strategy_daily_performance.daily_return`（**小数比例**：`0.01` = 1%）→ 按 allocator_id 取最近 `vol_lookback` 个交易日，`std(ddof=1) × √252` 年化 |
+| ❌ 未实现 | bar_dict 实时计算（原 P1 设想） | 需要按策略 universe 聚合等权日收益，未落地；当前实现不依赖回测时的 bar_dict |
+| ❌ 未实现 | `factor_data.VOLATILITY_3M` | 预计算因子，未接入 |
 
-**P1 的实现**：CapitalAllocator 在每个交易日维护两个固定长度的 `deque`（maxlen=60），从 bar_dict 计算等权日收益后追加，取 std × √252。
+**实现位置**：`quant_server/modules/strategy/engines/composite_weights.py`（纯函数
+`annualized_volatility` / `inverse_volatility_weights` / `blend_allocation`）+
+`capital_allocator.py`（`update_volatility` 喂入、`strategy_volatility` 查询、
+`_blend_with_risk_parity` 混合）；实盘喂数在 `composite_service._rebalance_one_group`，
+**只在 `risk_parity_enabled` 为真时查库**，查库失败只降级为基准权重（不抛错）。
+
+**样本门槛**：`rp_min_observations`（默认 20，且被钳制为 ≤ `vol_lookback`）——
+样本不足的腿视为「无有效波动率」，按混合语义保留 `(1-strength)×base`；
+所有腿都无样本 → 整体退回 Regime 基准。**回测侧当前不喂数 → 回测中开启 RP 等价于关闭**
+（已登记 T6-4.1）。
 
 ### 3.3 双层混合
 
@@ -130,6 +139,10 @@ def get_allocation(regime: int, volatilities: dict, strength: float = 0.3) -> di
     return clamped
 ```
 
+> ⚠️ 实际实现（`CapitalAllocator._normalize_and_clamp`）在钳制之后**还会再归一一次**，
+> 因此 5% 下限是「钳制前」的软约束，多腿小权重会被击穿（`{0.96,0.02,0.02}` →
+> `0.9048/0.0476/0.0476`）。属既有缺陷，登记 T6-5。
+
 **strength = 0 时完全退化为纯 Regime 固定比例，等价于旧方案。向后兼容。**
 
 **为什么是双层而不是纯风险平价：**
@@ -149,12 +162,14 @@ def get_allocation(regime: int, volatilities: dict, strength: float = 0.3) -> di
 | `vol_floor` | 0.01 | 年化波动率下限，防止 `1/σ → ∞` |
 | `vol_cap` | 2.0 | 年化波动率上限，防止权重归零 |
 | `rp_blend_strength` | 0.3 | RP 混合强度：0=纯 Regime，1=纯 RP |
-| `rp_rebalance_freq` | "monthly" | RP 部分重算频率（daily/weekly/monthly） |
+| `rp_rebalance_freq` | "monthly" | RP 部分重算频率（**当前未生效**：实盘每次 rebalance 都新建分配器，权重每日重算 —— 登记 T6-4.4） |
+| `rp_min_observations` | 20 | 波动率最少样本数，超过 `vol_lookback` 会被钳到该值（T6-4 新增） |
 
-**Rebalance 触发规则**：
+**Rebalance 触发规则（现状）**：
 - **Regime 变化**：立即触发，基准权重即时切换
-- **Regime 不变**：按 `rp_rebalance_freq` 周期更新 RP 权重
-- 波动率缓冲区每日更新，无论是否触发 rebalance
+- **Regime 不变**：`rp_rebalance_freq` 的周期判断**未生效**，实盘每次 rebalance 都会重算
+  （`CompositeService` 每次新建 `CapitalAllocator`，`_allocation` 恒空 → 条件短路，T6-4.4）
+- 波动率缓冲区由调用方每日喂入（`update_volatility`），只在进程内保留
 
 ---
 

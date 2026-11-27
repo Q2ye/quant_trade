@@ -23,10 +23,11 @@ CapitalAllocator — 多策略资金分配器
 版本历史
 ================================================================================
 P0: 固定 Regime + 固定比例分配（无风险平价）
-P1: 动态 Regime（CSI500 MA）+ bar 波动率缓冲区 + 风险平价（可选）
+P1: 动态 Regime（CSI500 MA）+ 策略日收益波动率 + 风险平价（可选，默认关闭）
 P2: pause/resume 休眠 + resume 预热 + 主动再平衡
 """
 import logging
+import math
 from collections import deque
 from datetime import date
 from typing import Dict, List, Optional
@@ -35,7 +36,13 @@ import numpy as np
 
 from shared.market_regime import REGIME_GATE_BAND
 
-from modules.strategy.engines.composite_weights import LEGACY_TWO_MEMBER_ALLOCATION
+from modules.strategy.engines.composite_weights import (
+    LEGACY_TWO_MEMBER_ALLOCATION,
+    RP_MIN_OBSERVATIONS,
+    annualized_volatility,
+    blend_allocation,
+    inverse_volatility_weights,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +83,8 @@ class CapitalAllocator:
         "vol_cap": 2.0,                   # 年化波动率上限
         "rp_blend_strength": 0.3,         # 风险平价混合强度: 0=纯 Regime, 1=纯 RP
         "rp_rebalance_freq": "monthly",   # RP 重算频率: daily/weekly/monthly
+        # 波动率最少样本数：低于此数视为「无有效波动率」→ 该腿退回基准（见 T6-4 决策 D4）
+        "rp_min_observations": RP_MIN_OBSERVATIONS,
         # CSI500 vs MA250 偏离阈值（±3% 带，全系统单一来源 shared.market_regime.REGIME_GATE_BAND）。
         # 2026-11-26 修正：原为 0.0（二元门），与高波动 annual_gate_band=0.03 并不对齐，
         # 实测 2023-01~2026-11 共 940 个交易日中两口径 regime 不一致 164 天（17.45%），
@@ -133,14 +142,81 @@ class CapitalAllocator:
         self._last_rebalance_date: Optional[date] = None
         self._rebalance_counter = 0
 
-        # ---- P1 字段（P0 预创建，暂不使用） ----
-        # 每个策略的波动率滚动缓冲区 {strategy_id: deque(maxlen=vol_lookback)}
+        # ---- 风险平价状态（T6-4） ----
+        # 波动率窗口与最小样本数做一次归一（配置来自 JSONB，可能是字符串/浮点/负数）：
+        # 直接进 `deque(maxlen=…)` 会抛 ValueError/TypeError，等于把配置错误变成运行期崩溃
+        # （评审 F3）。这里统一成整数并给下限，`rp_min_observations` 不得超过窗口长度，
+        # 否则该腿永远拿不到波动率且静默退回基准（评审 F4）。
+        self._vol_lookback = self._normalize_lookback(self._params.get("vol_lookback"))
+        self._rp_min_observations = self._normalize_min_observations(
+            self._params.get("rp_min_observations"), self._vol_lookback
+        )
+        self._params["vol_lookback"] = self._vol_lookback
+        self._params["rp_min_observations"] = self._rp_min_observations
+
+        # 每个策略的日收益滚动缓冲 {allocator_id: deque(maxlen=vol_lookback)}。
+        # 由调用方通过 `update_volatility()` 喂入（分配器本身不查库，保持纯计算）。
         self._vol_buffers: Dict[str, deque] = {
-            sid: deque(maxlen=self._params["vol_lookback"])
-            for sid in self._strategy_ids
+            sid: deque(maxlen=self._vol_lookback) for sid in self._strategy_ids
         }
-        # 每个策略的 Universe 代理: "etf_pool" | "csi500" | "all_stocks"
-        self._strategy_universes: Dict[str, str] = {}
+        # 已警告过的未知 allocator_id（同一个 id 只刷一次 WARNING）
+        self._warned_vol_ids: set = set()
+
+    #: `vol_lookback` 上限：每次 rebalance 要按「每腿 N 行」拉库 + 分配 deque，
+    #: 无上限时一个错配置（如 100000）就能打爆内存与数据库（评审 F18）。
+    MAX_VOL_LOOKBACK: int = 5000
+
+    @staticmethod
+    def _normalize_lookback(raw: object) -> int:
+        """`vol_lookback` → int（2 ≤ N ≤ MAX_VOL_LOOKBACK），非法值回落默认并 WARNING。"""
+        try:
+            value = int(float(raw))  # type: ignore[arg-type]
+        except (TypeError, ValueError, OverflowError):
+            logger.warning(
+                f"CapitalAllocator: vol_lookback={raw!r} 无法转为整数，"
+                f"回落到默认 {CapitalAllocator.DEFAULT_PARAMS['vol_lookback']}"
+            )
+            return int(CapitalAllocator.DEFAULT_PARAMS["vol_lookback"])
+        if value < 2:
+            logger.warning(
+                f"CapitalAllocator: vol_lookback={value} 小于下限 2（至少要有 2 个"
+                f"样本才能算 std），回落到默认 {CapitalAllocator.DEFAULT_PARAMS['vol_lookback']}"
+            )
+            return int(CapitalAllocator.DEFAULT_PARAMS["vol_lookback"])
+        if value > CapitalAllocator.MAX_VOL_LOOKBACK:
+            logger.warning(
+                f"CapitalAllocator: vol_lookback={value} 超过上限 "
+                f"{CapitalAllocator.MAX_VOL_LOOKBACK}（每腿要按此拉库并分配缓冲），"
+                f"已钳到上限"
+            )
+            return CapitalAllocator.MAX_VOL_LOOKBACK
+        return value
+
+    @staticmethod
+    def _normalize_min_observations(raw: object, lookback: int) -> int:
+        """`rp_min_observations` → int，且不得大于窗口长度（否则永远不生效）。"""
+        try:
+            value = int(float(raw))  # type: ignore[arg-type]
+        except (TypeError, ValueError, OverflowError):
+            logger.warning(
+                f"CapitalAllocator: rp_min_observations={raw!r} 无法转为整数，"
+                f"回落到默认 {RP_MIN_OBSERVATIONS}"
+            )
+            value = RP_MIN_OBSERVATIONS
+        if value < 2:
+            value = 2
+        if value < RP_MIN_OBSERVATIONS:
+            logger.warning(
+                f"CapitalAllocator: rp_min_observations={value} < 经验门槛 "
+                f"{RP_MIN_OBSERVATIONS}，波动率与权重可能被放大（技术可用、统计意义弱）"
+            )
+        if value > lookback:
+            logger.warning(
+                f"CapitalAllocator: rp_min_observations={value} 大于 vol_lookback="
+                f"{lookback}，该腿将永远拿不到波动率，已钳到 {lookback}"
+            )
+            value = lookback
+        return value
 
     # =========================================================================
     # P0: 核心方法
@@ -238,7 +314,7 @@ class CapitalAllocator:
         if not self._params.get("risk_parity_enabled", False):
             return self._normalize_and_clamp(base)
 
-        # P1: Regime + 风险平价混合（TODO）
+        # P1: Regime + 风险平价混合（已实现，见 _blend_with_risk_parity）
         return self._blend_with_risk_parity(base)
 
     def _normalize_and_clamp(
@@ -268,7 +344,7 @@ class CapitalAllocator:
         return {sid: v / total2 for sid, v in clamped.items()}
 
     # =========================================================================
-    # P0: RP rebalance 调度（占位）
+    # P0: RP rebalance 调度（按 rp_rebalance_freq 判定；实盘每次新建分配器使其不生效，见 T6-4.4）
     # =========================================================================
 
     def _should_rp_rebalance(self, trade_date: date) -> bool:
@@ -295,20 +371,97 @@ class CapitalAllocator:
         return False
 
     # =========================================================================
-    # P1: 风险平价混合（占位，P0 不调用）
+    # P1: 风险平价混合（T6-4 真实现；risk_parity_enabled=False 时不调用）
     # =========================================================================
 
     def _blend_with_risk_parity(
         self, base: Dict[str, float]
     ) -> Dict[str, float]:
         """
-        Regime 基准 + 风险平价微调 → 最终分配。
+        Regime 基准 + 风险平价微调 → 最终分配（T6-4 真实现）。
 
-        P1 实现: 从 _vol_buffers 读取各策略滚动波动率，计算 RP 权重，
-                 按 rp_blend_strength 混合。
+        步骤：
+        1. 只对「基准权重 > 0 且已有有效波动率」的腿收集 σ；
+        2. 一条有效波动率都没有 → 退回基准（等价关闭，只打一条 INFO）；
+        3. `w = (1-s)·base + s·(1/σ 归一)`，再走 `_normalize_and_clamp`。
+
+        注意：基准权重为 0 的腿（如牛市不让防守参与）**永远保持 0** —— 逆波动率
+        不该把"择时决定不配钱"的腿救回来。
         """
-        # P1 TODO
-        return self._normalize_and_clamp(base)
+        vols: Dict[str, float] = {}
+        for sid, weight in base.items():
+            if weight <= 0:
+                continue
+            vol = self.strategy_volatility(sid)
+            if vol is not None:
+                vols[sid] = vol
+
+        if not vols:
+            logger.info(
+                "CapitalAllocator: 风险平价已开启但无有效波动率样本"
+                f"（需要 ≥{self._params.get('rp_min_observations')} 个交易日），"
+                "本轮退回 Regime 基准权重"
+            )
+            return self._normalize_and_clamp(base)
+
+        overlay = inverse_volatility_weights(
+            vols,
+            vol_floor=self._params.get("vol_floor", 0.01),
+            vol_cap=self._params.get("vol_cap", 2.0),
+        )
+        if not overlay:
+            logger.info(
+                "CapitalAllocator: 风险平价的波动率全部非法（floor/cap 配置可疑），"
+                "本轮退回 Regime 基准权重"
+            )
+            return self._normalize_and_clamp(base)
+
+        blended = blend_allocation(
+            base, overlay, strength=self._params.get("rp_blend_strength", 0.3)
+        )
+        return self._normalize_and_clamp(blended)
+
+    # =========================================================================
+    # 风险平价：波动率喂入与查询（T6-4）
+    # =========================================================================
+
+    def update_volatility(self, strategy_id: str, daily_return: float) -> bool:
+        """喂入一个交易日的策略日收益（由实盘/回测调用方提供）。
+
+        Returns:
+            True = 已记录；False = 未知 allocator_id 或非有限值（不写缓冲，不抛异常）。
+        """
+        if strategy_id not in self._vol_buffers:
+            if strategy_id not in self._warned_vol_ids:
+                self._warned_vol_ids.add(strategy_id)
+                logger.warning(
+                    f"CapitalAllocator.update_volatility: 未知 allocator_id="
+                    f"'{strategy_id}'（已知: {list(self._vol_buffers)}），该样本被忽略"
+                )
+            return False
+        if isinstance(daily_return, bool):
+            logger.warning(
+                f"CapitalAllocator.update_volatility: allocator_id='{strategy_id}' "
+                f"收到 bool 日收益 {daily_return!r}（True/False 会被当成 100%/0%），已拒绝"
+            )
+            return False
+        try:
+            value = float(daily_return)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(value):
+            return False
+        self._vol_buffers[strategy_id].append(value)
+        return True
+
+    def strategy_volatility(self, strategy_id: str) -> Optional[float]:
+        """某策略的年化波动率；样本不足或方差为 0 → None（不猜）。"""
+        buf = self._vol_buffers.get(strategy_id)
+        if not buf:
+            return None
+        return annualized_volatility(
+            list(buf), min_observations=self._rp_min_observations
+        )
 
     # =========================================================================
     # 查询接口
