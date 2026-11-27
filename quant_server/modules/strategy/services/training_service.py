@@ -224,6 +224,56 @@ DEFAULT_ETF_POOL = [
 ]
 
 
+def _split_masks(
+    trade_dates: "pd.Series",
+    label_end_dates: "pd.Series",
+    train_end: date,
+    val_end: date,
+) -> "Dict[str, pd.Series]":
+    """按日期切分并保证标签窗口不跨段（T5-3 / 17 号 §3-2）。
+
+    - train：样本日与标签窗口末日都 <= train_end
+    - val：样本日 > train_end 且标签窗口末日 <= val_end
+    - test：样本日 > val_end（只评估，不参与训练/早停/标准化，无需限制窗口）
+    """
+    td = pd.to_datetime(trade_dates).dt.date
+    ld = pd.to_datetime(label_end_dates).dt.date
+    train = (td <= train_end) & (ld <= train_end)
+    val = (td > train_end) & (td <= val_end) & (ld <= val_end)
+    test = td > val_end
+    return {"train": train, "val": val, "test": test}
+
+
+def _impute_within_splits(
+    frame: "pd.DataFrame",
+    masks: "Dict[str, pd.Series]",
+    feature_codes: "List[str]",
+) -> "Dict[str, pd.DataFrame]":
+    """逐段前向填充 + 训练段中位数补缺（T5-3 / 17 号 §3-2）。
+
+    原实现 `ffill().bfill()` 在切分**之前**对全量数据双向填充，`bfill` 会用未来值
+    回填缺失（训练集因此看到未来），且 `fillna(X.median())` 的中位数含验证/测试集。
+    现在：
+      1. 每段内部按 `ts_code` 只做 `ffill()`（不 bfill，段与段之间不动），
+      2. 中位数只在训练段计算，验证/测试段沿用同一中位数（线上也是固定 0 填充，不再二次拟合）。
+    """
+    parts: Dict[str, pd.DataFrame] = {}
+    for name, mask in masks.items():
+        part = frame.loc[mask, ["ts_code", "trade_date"] + list(feature_codes)].copy()
+        part = part.sort_values(["ts_code", "trade_date"], kind="mergesort")
+        part[list(feature_codes)] = part.groupby("ts_code")[list(feature_codes)].ffill()
+        parts[name] = part
+    if parts["train"].empty:
+        # B9：空训练段会让 train_median 成为 NaN、fillna 静默 no-op（特征全 NaN 仍能进模型），
+        # 因此在 helper 内 fail-closed，而不是只靠调用方检查。
+        raise ValueError("训练段为空，无法计算填充中位数（检查 train_end 与数据区间）")
+    train_median = parts["train"][list(feature_codes)].median()
+    for name, part in parts.items():
+        part[list(feature_codes)] = part[list(feature_codes)].fillna(train_median)
+        parts[name] = part
+    return parts
+
+
 class TrainingService:
     """LightGBM 策略离线训练服务"""
 
@@ -306,6 +356,9 @@ class TrainingService:
                 labels.append({
                     "ts_code": ts_code,
                     "trade_date": grp["trade_date"].iloc[i],
+                    # T5-3（17 号 §3-2）：该样本用到的最后一个未来交易日。
+                    # 切分时要求 label_end_date <= 该段截止日，否则标签窗口会跨段读取未来价格。
+                    "label_end_date": grp["trade_date"].iloc[i + N],
                     "target": target,
                 })
 
@@ -391,24 +444,44 @@ class TrainingService:
                 len(merged), _dist["counts"][0], _dist["counts"][1], _dist["counts"][2],
             )
 
-            # 缺失值
-            X = merged[feature_codes].copy()
-            for col in feature_codes:
-                X[col] = merged.groupby("ts_code")[col].transform(lambda x: x.ffill().bfill())
-            X = X.fillna(X.median())
-            # y 已是 0/1/2 三分类（T4-5），此后再不压缩
-            date_arr = pd.to_datetime(merged["trade_date"])
-
-            # 4. 数据划分
+            # 4. 数据划分（T5-3：先切分，再按段填充，避免任何跨段泄漏）
             if progress_callback:
                 progress_callback("splitting_data", 0.5)
-            train_mask = date_arr.dt.date <= train_end
-            val_mask = (date_arr.dt.date > train_end) & (date_arr.dt.date <= val_end)
-            test_mask = date_arr.dt.date > val_end
+            if "label_end_date" not in merged.columns:
+                raise ValueError("标签缺少 label_end_date，无法保证窗口不跨段（T5-3）")
+            merged = merged.reset_index(drop=True)
+            frame = merged[["ts_code", "trade_date"] + list(feature_codes)].copy()
+            masks = _split_masks(
+                merged["trade_date"], merged["label_end_date"], train_end, val_end
+            )
+            y_series = pd.Series(np.asarray(y), index=frame.index)
+            # 只在「样本日本应属于 train/val」的行里统计被窗口约束剔除的数量
+            # （test 段不在统计范围内，否则会把测试集行数混进"剔除"数）。
+            _nat = int(merged["label_end_date"].isna().sum())
+            if _nat:
+                # B8：上游 load_labels 异常会产生 NaT，这些样本三段都不收，必须显式告知。
+                logger.warning("标签窗口末日缺失（NaT）%d 行，已从三段中剔除", _nat)
+            _td = pd.to_datetime(merged["trade_date"]).dt.date
+            _in_span = _td <= val_end
+            dropped = int((_in_span & ~masks["train"] & ~masks["val"]).sum())
+            parts = _impute_within_splits(frame, masks, feature_codes)
+            empty = [name for name, part in parts.items() if part.empty]
+            if empty:
+                raise ValueError(f"切分后无样本的段: {empty}（检查 train_end/val_end 与数据区间）")
+            logger.info(
+                "切分: train=%d / val=%d / test=%d（标签窗口跨段剔除 %d 行）",
+                len(parts["train"]), len(parts["val"]), len(parts["test"]), dropped,
+            )
 
-            X_tr, y_tr = X[train_mask].values, y[train_mask]
-            X_va, y_va = X[val_mask].values, y[val_mask]
-            X_te, y_te = X[test_mask].values, y[test_mask]
+            def _xy(name):
+                part = parts[name]
+                xs = part[list(feature_codes)].to_numpy(dtype=float)
+                ys = y_series.loc[part.index].to_numpy()
+                return xs, ys
+
+            X_tr, y_tr = _xy("train")
+            X_va, y_va = _xy("val")
+            X_te, y_te = _xy("test")
 
             # 5. 标准化 + 训练
             if progress_callback:
