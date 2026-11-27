@@ -40,6 +40,9 @@ __description__ = "量化交易系统策略管理模块"
 
 logger = logging.getLogger(__name__)
 
+# T5-4(5-6)：pending_manual 信号的保留天数（超期未确认即置 expired）
+SIGNAL_PENDING_TTL_DAYS = 3
+
 
 # 导出主要接口
 async def shutdown () -> None:
@@ -161,7 +164,32 @@ async def initialize (
                 except Exception as e:
                     logger.warning("独立策略 sizing 基准同步失败（非致命）: %s", e)
 
+            async def _task_signal_expiry(today):
+                """T5-4(5-6)：把超过保留期的 pending_manual 信号标记为 expired。
+
+                此前 `expire_stale_signals` 只有定义、全仓零调用 → 人工待办列表只增不减。
+                只动 pending_manual，不触碰 confirmed/executed。
+                """
+                from datetime import date as _date, timedelta as _timedelta
+
+                from shared.database.session import get_session_manager
+                from shared.database.repositories.strategy.signal.signal_repo_v2 import (
+                    expire_stale_signals,
+                )
+
+                cutoff = (today if isinstance(today, _date) else _date.today()) - _timedelta(
+                    days=SIGNAL_PENDING_TTL_DAYS
+                )
+                try:
+                    async with get_session_manager().get_session() as _s:
+                        n = await expire_stale_signals(_s, cutoff)
+                        if n:
+                            logger.info("过期信号清理完成: %d 条（截止 %s）", n, cutoff)
+                except Exception as e:
+                    logger.warning("过期信号清理失败（非致命）: %s", e)
+
             await main_engine.register_daily_task("strategy_capital_sync", _task_capital_sync, phase="post_gate", order=5)
+            await main_engine.register_daily_task("signal_expiry", _task_signal_expiry, phase="post_gate", order=15)
             await main_engine.register_daily_task("composite_rebalance", _task_rebalance, phase="post_gate", order=10)
             await main_engine.register_daily_task("strategy_drive", _task_drive, phase="post_gate", order=20)
         return success

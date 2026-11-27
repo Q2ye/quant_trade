@@ -14,6 +14,7 @@
 
 import asyncio
 import logging
+import os
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -59,6 +60,10 @@ class RiskEngine(EngineBase):
         self._position_engine = position_engine
         self._threshold_repo = threshold_repo
         self._session_factory = session_factory
+        # T5-4(5-2)：risk_rules.rule_name → id 的进程内缓存；None 表示查过但不存在
+        self._rule_id_cache: Dict[str, Optional[str]] = {}
+        # T5-4(5-2)：系统触发事件的用户主体（懒解析，None 表示尚未查）
+        self._system_user_id: Optional[str] = None
 
         # 配置
         self.risk_check_enabled = cfg.get(
@@ -545,6 +550,13 @@ class RiskEngine(EngineBase):
                     level = severity if severity in ("warning", "error", "critical") else "warning"
                     violation = {
                         "rule_name": rule.get_name(),
+                        # T5-4(5-2)：risk_events.rule_id/user_id 是 NOT NULL 外键，
+                        # 过去这里不填 → _persist_risk_event 的守卫恒命中 → 事件全丢。
+                        # rule_id 按规则名从 risk_rules 解析（缓存），user_id 取信号上下文，
+                        # 缺失时由 _persist_risk_event 回退到系统主体。
+                        "rule_id": await self._resolve_rule_id(rule.get_name()),
+                        "strategy_id": (signal_data or {}).get("strategy_id"),
+                        "user_id": (signal_data or {}).get("user_id"),
                         "message": message,
                         "signal_data": signal_data,
                         "level": level,
@@ -598,22 +610,112 @@ class RiskEngine(EngineBase):
             return "reduce_size"
         return None
 
+    async def _resolve_rule_id(self, rule_name: str) -> Optional[str]:
+        """按规则名解析 risk_rules.id（T5-4 / 5-2）。
+
+        risk_events.rule_id 是 NOT NULL 外键，而运行时规则对象只有 name。
+        这里按 rule_name 查一次并缓存（含"查过但没有"的 None，避免每次重查）。
+        """
+        if not rule_name:
+            return None
+        if rule_name in self._rule_id_cache:
+            return self._rule_id_cache[rule_name]
+        if not self._session_factory:
+            return None
+        try:
+            from sqlalchemy import text as _text
+
+            async with self._session_factory() as session:
+                rows = (
+                    await session.execute(
+                        _text(
+                            "SELECT id, is_active FROM risk_rules WHERE rule_name = :n "
+                            "ORDER BY (is_active IS TRUE) DESC, id LIMIT 5"
+                        ),
+                        {"n": rule_name},
+                    )
+                ).all()
+        except Exception as e:  # 落库旁路，解析失败不影响风控判定
+            # M3（复审）：异常**不得**写入缓存 —— 否则一次连接抖动会让该规则直到重启都不落库
+            logger.warning("解析 risk_rules.id 失败（rule=%s，本次不缓存）: %s", rule_name, e)
+            return None
+        if not rows:
+            self._rule_id_cache[rule_name] = None
+            return None
+        if len(rows) > 1:
+            # DDL 的 rule_name 无 UNIQUE 约束（ORM 写了 unique=True，DDL/ORM 已知漂移），
+            # 同名多行会让审计归属指错规则 → 必须可见。
+            logger.warning(
+                "risk_rules 同名多行（rule=%s，共 %d 行），取 is_active 优先的第一行 %s",
+                rule_name, len(rows), rows[0][0],
+            )
+        resolved = str(rows[0][0])
+        self._rule_id_cache[rule_name] = resolved
+        return resolved
+
+    async def _resolve_system_user_id(self) -> Optional[str]:
+        """系统触发事件的用户主体（T5-4 / 5-2）。
+
+        优先级：env `RISK_EVENT_SYSTEM_USER_ID` → sys_users 中 role='admin' 且 is_active 的第一条。
+        无用户上下文（实盘信号链路 / 回测）时用它，避免 risk_events 因 NOT NULL 外键而全丢。
+        """
+        if self._system_user_id is not None:
+            return self._system_user_id
+        candidate = (os.getenv("RISK_EVENT_SYSTEM_USER_ID") or "").strip() or None
+        if candidate is None and self._session_factory:
+            try:
+                from sqlalchemy import text as _text
+
+                async with self._session_factory() as session:
+                    row = await session.execute(
+                        _text(
+                            "SELECT id FROM sys_users "
+                            "WHERE role = 'admin' AND is_active IS TRUE "
+                            "ORDER BY created_at LIMIT 1"
+                        )
+                    )
+                    first = row.first()
+                    candidate = str(first[0]) if first and first[0] else None
+            except Exception as e:
+                logger.debug("解析系统用户失败: %s", e)
+        self._system_user_id = candidate
+        return candidate
+
     async def _persist_risk_event(self, event_data: Dict[str, Any]) -> None:
         """持久化风险事件到 DB（如果 session_factory 可用）。
 
         risk_events.rule_id / user_id 均为 NOT NULL 外键（→ risk_rules / sys_users）。
-        内置规则（如 limit_up_down/suspension）无对应 DB 规则行、回测场景无用户上下文，
-        此时缺失必填外键 → 直接跳过落库（事件仍保留在 _risk_events 内存并经 EventEngine
-        广播，回测报告另有 _risk_violations 收集），避免向超表插入违反 NOT NULL/FK 的记录
-        导致事务回滚刷屏、并静默丢失。
+
+        T5-4(5-2) 后的语义：
+        - rule_id 由 `_resolve_rule_id(rule_name)` 解析（缓存；解析异常不缓存）；
+        - user_id 先取 signal_data，缺失时回退系统主体（env 或 sys_users 的 active admin）；
+        - strategy_id 若为 `"unknown"`/空 → 归一为 NULL（该列可空，避免 FK 违反）；
+        - 仍缺 id 时 **WARNING** 并跳过；写入异常同样 WARNING（不再 DEBUG），但都不抛出，
+          因为本函数处在风控检查旁路，不能影响交易主链路。
         """
         if not self._session_factory:
             return
         # 必填外键守卫：缺 rule_id/user_id（内置规则/回测）→ 不落库
         rule_id = event_data.get("rule_id")
         user_id = event_data.get("user_id")
-        if not rule_id or not user_id:
+        # T5-4(5-2)：信号链路不带 user_id，回退到系统主体；仍缺失才放弃（并留痕）
+        if not user_id:
+            user_id = await self._resolve_system_user_id()
+            if user_id and self._session_factory:
+                logger.debug("风险事件使用系统主体 user_id=%s（rule=%s）", user_id, event_data.get("rule_name"))
+        missing = [name for name, value in (("rule_id", rule_id), ("user_id", user_id)) if not value]
+        if missing:
+            # 过去这里静默 return，导致 risk_events 恒空且无人察觉；现在必须可见
+            logger.warning(
+                "风险事件未落库: rule=%s 缺少 %s（risk_rules 无同名行，或 sys_users 无可用主体）",
+                event_data.get("rule_name"), "/".join(missing),
+            )
             return
+        strategy_id = event_data.get("strategy_id")
+        if strategy_id in (None, "", "unknown"):
+            # M1（复审）：signal_engine 在缺失时写字符串 "unknown"，直传会 100% 触发
+            # strategies 的 FK 违反 —— 归一为 NULL（该列本身可空）。
+            strategy_id = None
         try:
             from shared.database.repositories.trading.risk.risk_event_repo import (
                 RiskEventRepository,
@@ -623,7 +725,7 @@ class RiskEngine(EngineBase):
                 await repo.create({
                     "rule_id": rule_id,
                     "user_id": user_id,
-                    "strategy_id": event_data.get("strategy_id"),
+                    "strategy_id": strategy_id,
                     "event_type": event_data.get("event_type", "risk.event"),
                     "event_message": event_data.get("message", ""),
                     "trigger_value": event_data.get("signal_data", {}),
@@ -631,7 +733,12 @@ class RiskEngine(EngineBase):
                     "created_at": event_data.get("created_at"),
                 })
         except Exception as e:
-            logger.debug("持久化风险事件失败（非致命）: %s", e)
+            # B2（复审）：01:69 要求"落库失败必须可见" —— 过去这里只 DEBUG，
+            # 叠加 FK 漂移时 risk_events 恒空且无人察觉。保留非致命语义，但升级为 WARNING。
+            logger.warning(
+                "风险事件落库失败（非致命）rule=%s rule_id=%s strategy_id=%s: %s",
+                event_data.get("rule_name"), rule_id, strategy_id, e,
+            )
 
     # ==================== 周期级风险巡检 ====================
 
