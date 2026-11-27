@@ -5,8 +5,17 @@
   "status": "DONE",
   "created": "2026-11-27",
   "updated": "2026-11-27",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "3df139b"
+  ],
+  "scope": [
+    "quant_server/shared/portfolio/constraints.py",
+    "quant_server/shared/portfolio/__init__.py",
+    "quant_server/modules/strategy/services/composite_service.py",
+    "quant_server/modules/backtest/engines/backtest_engine.py",
+    "quant_server/tests/shared/test_portfolio_constraints.py",
+    "quant_server/tests/modules/test_strategy/test_composite_risk_wiring.py"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-27 11:19",
