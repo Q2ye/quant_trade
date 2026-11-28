@@ -22,11 +22,37 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from modules.strategy.services import model_registry as reg  # noqa: E402
 
 
+def _best_iteration_text(entry: dict) -> str:
+    """把登记条目的 `best_iteration` 转成可读文本（T4-5.1.4.1）。
+
+    T4-5.1.4 之前登记的条目**没有这个键**（现网 4 个 legacy 条目都是），
+    所以这里一律用 `.get()`：缺键显示 `-`，而不是抛 `KeyError` 或显示 0。
+
+    关于 `0`：LightGBM 未启用早停时 `best_iteration_ == 0`，但训练侧
+    `_best_iteration_of` / `_clean_best_iteration` 会把 `<= 0` 视为「没有真实树数」
+    并回退到 `n_estimators_` 或 `None`，**所以正常登记不会写入 0**。
+    这里仍保留 `0 -> "0"`：一是防御手工/外部写入，二是避免用
+    `entry.get(...) or "-"` 这类真值兜底——那会把任何 0 都当成缺失。
+    """
+    value = entry.get("best_iteration")
+    if isinstance(value, bool) or value is None:
+        return "-"
+    if isinstance(value, int):
+        return str(value) if value >= 0 else "-"
+    if isinstance(value, float):
+        # 整数值的 float（JSON 可能把 8 反序列化成 8.0）按整数显示；其余视为脏值
+        if value.is_integer() and value >= 0:
+            return str(int(value))
+        return "-"
+    return "-"
+
+
 def _fmt(entry: dict, approved: str) -> str:
     mark = "*" if entry.get("id") == approved else " "
     return (
         f"{mark} {entry.get('id')}  {entry.get('label_type') or '-'}  "
         f"num_class={entry.get('num_class')}  auc_val={entry.get('auc_val')}  "
+        f"best_iteration={_best_iteration_text(entry)}  "
         f"{entry.get('file')}  recorded_at={entry.get('recorded_at')}"
     )
 
