@@ -794,6 +794,9 @@ class TrainingService:
                 "macro_unreliable_classes": list(rare_classes),
                 "features_n": len(feature_codes),
                 "n_samples": len(merged),
+                # T4-5.1.5：训练段行数（与日志 n_train 同源），供结果页区分
+                # “合并后总行数”与“真正参与训练的行数”
+                "n_train": len(X_tr),
                 "test_signals": int(n_te),
                 "test_win_rate": float(wr_te),
                 "feature_importance": dict(zip(

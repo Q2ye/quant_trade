@@ -77,6 +77,8 @@ function startPolling() {
           auc_test: d.auc_test, threshold: d.threshold, test_win_rate: d.test_win_rate,
           test_signals: d.test_signals, features_n: d.features_n,
           n_samples: d.n_samples, model_path: d.model_path,
+          // T4-5.1.5：旧任务（result 摘要缺失）时这两个指标显示 -，不再静默空白
+          best_iteration: undefined, n_train: undefined,
         };
         stopPolling();
         training.value = false;
@@ -94,6 +96,14 @@ function startPolling() {
 function stopPolling() {
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
 }
+
+/** 树数：早停后的真实树数；未启用早停（best_iteration 为 0/缺失）时回退 n_estimators */
+const treeCount = computed(() => {
+  const bi = result.value?.best_iteration;
+  if (typeof bi === "number" && bi > 0) return bi;
+  const ne = result.value?.n_estimators;
+  return typeof ne === "number" && ne > 0 ? ne : null;
+});
 
 /** 特征重要性 Top5（归一化为百分比条） */
 const topFeatures = computed(() => {
@@ -252,6 +262,14 @@ onUnmounted(stopPolling);
             <div class="metric">
               <span class="metric-label">样本数</span>
               <span class="metric-value">{{ result.n_samples ?? "-" }}</span>
+            </div>
+            <div class="metric" title="早停后的真实树数；未启用早停时等于 n_estimators">
+              <span class="metric-label">树数</span>
+              <span class="metric-value">{{ treeCount ?? "-" }}</span>
+            </div>
+            <div class="metric" title="训练段样本行数（不含验证/测试段）">
+              <span class="metric-label">训练样本</span>
+              <span class="metric-value">{{ result.n_train ?? "-" }}</span>
             </div>
           </div>
           <div v-if="result.model_path" class="model-path">
