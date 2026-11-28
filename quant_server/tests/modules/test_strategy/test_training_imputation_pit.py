@@ -144,16 +144,111 @@ def test_no_bfill_call_anywhere_in_module() -> None:
     assert hits == [], f"模块内仍有 bfill 调用: 行 {hits}"
 
 
+def _load_toml_reader():
+    """返回能解析 TOML 的模块；两者都拿不到时**失败**（不 skip）。
+
+    pyproject 声明 `requires-python = ">=3.8"`，而 `tomllib` 只有 3.11+ 才有；
+    3.8–3.10 由 dev extra 的 `tomli` 条件依赖兜底。缺依赖说明环境不满足本仓库
+    声明的 dev 依赖，应失败而不是静默跳过（skip 会让「ML 依赖守卫」在低版本上消失）。
+    """
+    import importlib
+
+    for name in ("tomllib", "tomli"):
+        try:
+            return importlib.import_module(name)
+        # importlib 对 sys.modules[name] 为 None 抛 ModuleNotFoundError（ImportError 子类）；
+        # 真实 `import tomli` 缺子依赖时抛的是 ImportError，故捕父类。
+        except ImportError:
+            continue
+    raise AssertionError(
+        "缺少 TOML 解析器：pip install tomli（Python < 3.11 必需，"
+        "已由 pyproject.toml 的 dev extra 声明）"
+    )
+
+
 def test_ml_dependencies_declared() -> None:
     from pathlib import Path
 
-    try:
-        import tomllib  # noqa: PLC0415  (py>=3.11)
-    except ModuleNotFoundError:  # B7：pyproject 声明支持 >=3.8
-        tomllib = pytest.importorskip("tomli")
+    toml = _load_toml_reader()
 
     root = Path(ts.__file__).resolve().parents[3]
-    data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    data = toml.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     deps = " ".join(data["project"]["dependencies"]).lower()
     for name in ("lightgbm", "scikit-learn", "joblib"):
         assert name in deps, f"pyproject.toml 缺少依赖声明: {name}"
+
+
+def test_toml_reader_does_not_skip_or_return_none() -> None:
+    """AC-3b：实现不得用 `importorskip` 或静默返回 None。
+
+    行为测试本身抓不到「退回 importorskip」——那会让用例变成 skip（rc=0、绿），
+    也就是本条 TASK 要修掉的原始缺陷。所以再锁一次实现源码。
+    """
+    import ast as _ast
+    import inspect
+    import textwrap
+
+    import re as _re
+
+    src = inspect.getsource(_load_toml_reader)
+    assert "importorskip" not in src, src
+    assert "pytest.skip" not in src, src
+    assert "SkipTest" not in src and "Skipped" not in src, src
+    assert "AssertionError" in src, src
+    # 不得出现 `return None`
+    assert not _re.search(r"return\s+None", src), src
+
+    # 子串检查对「删掉兜底」没有咬合力（"tomli" 是 "tomllib" 的子串，docstring 也含 tomli），
+    # 所以用 AST 锁 for 循环的候选元组字面量与顺序。
+    tree = _ast.parse(textwrap.dedent(src))
+    loops = [n for n in _ast.walk(tree) if isinstance(n, _ast.For)]
+    assert len(loops) == 1, f"期望恰好 1 个 for 循环，实际 {len(loops)}"
+    it = loops[0].iter
+    assert isinstance(it, _ast.Tuple), _ast.dump(it)
+    names = [e.value for e in it.elts if isinstance(e, _ast.Constant)]
+    assert names == ["tomllib", "tomli"], names
+
+
+def test_missing_toml_reader_fails_loudly(monkeypatch) -> None:
+    """AC-3：tomllib/tomli 都不可用时必须**失败**并给出安装提示（不得 skip）。"""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    monkeypatch.setitem(sys.modules, "tomli", None)
+
+    with pytest.raises(AssertionError, match="pip install tomli"):
+        _load_toml_reader()
+
+
+def test_pyproject_declares_toml_fallback() -> None:
+    """AC-4：`requires-python >=3.x` 与 tomli 条件依赖必须同时存在。"""
+    from pathlib import Path
+
+    toml = _load_toml_reader()
+    root = Path(ts.__file__).resolve().parents[3]
+    data = toml.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+
+    project = data["project"]
+    assert str(project["requires-python"]).startswith(">="), project["requires-python"]
+
+    runtime = project["dependencies"]
+    assert not [dep for dep in runtime if "tomli" in dep.lower()], runtime  # 只进 dev extra
+
+    dev = project["optional-dependencies"]["dev"]
+    fallbacks = [dep for dep in dev if "tomli" in dep and 'python_version < "3.11"' in dep]
+    assert len(fallbacks) == 1, dev
+
+
+def test_reader_falls_back_to_tomli_when_tomllib_missing(monkeypatch) -> None:
+    """3.8–3.10 路径：tomllib 不可用时必须用 tomli（而不是直接失败）。"""
+    import sys
+    import types
+
+    fake = types.ModuleType("tomli")
+    fake.loads = lambda text: {"via": "tomli", "text": text}  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    monkeypatch.setitem(sys.modules, "tomli", fake)
+
+    reader = _load_toml_reader()
+    assert reader is fake
+    assert reader.loads("a = 1") == {"via": "tomli", "text": "a = 1"}
