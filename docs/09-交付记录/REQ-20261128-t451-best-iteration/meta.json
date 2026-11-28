@@ -5,8 +5,14 @@
   "status": "DONE",
   "created": "2026-11-28",
   "updated": "2026-11-28",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "568e3ab"
+  ],
+  "scope": [
+    "quant_server/modules/strategy/services/training_service.py",
+    "quant_server/tests/modules/test_strategy/test_training_best_iteration.py",
+    "docs/09-交付记录/REQ-20261128-t451-best-iteration"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-28 12:19",
