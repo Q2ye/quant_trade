@@ -5,7 +5,9 @@
   "status": "DONE",
   "created": "2026-11-28",
   "updated": "2026-11-28",
-  "commits": [],
+  "commits": [
+    "251c7f7"
+  ],
   "scope": [
     "docs/review/20-训练样本量与窗口剔除实测-2026-11.md",
     "docs/review/18-二期可执行任务清单-2026-11.md",
