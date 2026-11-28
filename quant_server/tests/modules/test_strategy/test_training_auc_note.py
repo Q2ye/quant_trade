@@ -116,6 +116,42 @@ def test_bool_count_is_treated_as_zero_not_one():
         (0,),
     )
 
+def test_kind_is_none_when_all_classes_reach_threshold():
+    """AC-1：三类都达标 → 成因 `None`。"""
+    assert ts_mod._macro_unreliable_kind({0: 30, 1: 30, 2: 30}) is None
+    assert ts_mod._macro_unreliable_kind({0: 20, 1: 20, 2: 20}) is None
+
+
+def test_kind_is_sample_size_when_total_cannot_cover_all_classes():
+    """AC-2：总量 < 3×阈值 → `sample_size`（与哪几类稀无关）。"""
+    assert ts_mod._macro_unreliable_kind({0: 9, 1: 9, 2: 9}) == "sample_size"
+    # 只有两个稀类，但总量 59 < 60，仍属结构性不足
+    assert ts_mod._macro_unreliable_kind({0: 20, 1: 19, 2: 20}) == "sample_size"
+
+
+def test_kind_is_class_imbalance_when_total_sufficient():
+    """AC-3：总量够（≥60）但存在稀类 → `class_imbalance`。"""
+    assert ts_mod._macro_unreliable_kind({0: 30, 1: 8, 2: 30}) == "class_imbalance"
+    assert ts_mod._macro_unreliable_kind({0: 60, 1: 0, 2: 60}) == "class_imbalance"
+
+
+def test_kind_threshold_comes_from_argument():
+    """`min_count` 参数必须同时影响判据与成因（挡住写死 20）。"""
+    counts = {0: 12, 1: 12, 2: 12}  # 总量 36
+    assert ts_mod._macro_unreliable_kind(counts, min_count=20) == "sample_size"
+    assert ts_mod._macro_unreliable_kind(counts, min_count=10) is None
+
+
+def test_kind_ignores_dirty_counts_like_reliability():
+    """脏计数与 `_macro_reliability` 同口径：bool 丢弃、不可解析跳过。"""
+    assert ts_mod._macro_unreliable_kind(None) == "sample_size"
+    # bool 值按「缺失」丢弃：{0: True, 1: 5, 2: 5} 总量 10 < 60 → 样本量不足
+    assert ts_mod._macro_unreliable_kind({0: True, 1: 5, 2: 5}) == "sample_size"
+    # 同一规则在边界上：丢弃 bool 后总量恰为 60 → 属类失衡，不属样本量不足
+    assert ts_mod._macro_unreliable_kind({0: True, 1: 30, 2: 30}) == "class_imbalance"
+    assert ts_mod._macro_unreliable_kind({"0": 30, "1": 30, "2": 30}) is None
+
+
 def test_min_count_argument_overrides_constant():
     assert ts_mod._macro_reliability({0: 5, 1: 5, 2: 5}, min_count=5) == (True, ())
 
@@ -189,6 +225,60 @@ def test_artifact_cleans_dirty_counts_without_raising():
     assert meta["auc_macro_reliable"] is True
     assert meta["val_class_counts"] == {1: 20, 2: 21}
     assert meta["test_class_counts"] == {1: 20}
+
+
+def test_artifact_rejects_unknown_kind():
+    """AC-7：非法成因数按 None 落盘，合法值原样保留（评审 P3-1 的 M4 缺口）。"""
+    bogus = ts_mod.build_training_artifact(
+        auc_macro_reliable=False,
+        macro_unreliable_kind="bogus",
+        **_artifact_kwargs(),
+    )["metadata"]
+    assert bogus["macro_unreliable_kind"] is None
+
+    for kind in ("sample_size", "class_imbalance"):
+        kept = ts_mod.build_training_artifact(
+            auc_macro_reliable=False,
+            macro_unreliable_kind=kind,
+            **_artifact_kwargs(),
+        )["metadata"]
+        assert kept["macro_unreliable_kind"] == kind
+
+
+def test_sample_size_note_follows_threshold_constant(patched, monkeypatch, caplog):
+    """AC-4：`3×N` 中的 N 必须取自模块常量（评审 P3-1 的 M7 缺口）。"""
+    svc = patched
+    # 阈值提到 10：27 行 < 3×10 = 30 → 仍属样本量不足，但文案必须写 3×10 而不是 3×20
+    monkeypatch.setattr(ts_mod, "MIN_CLASS_COUNT_FOR_MACRO", 10)
+    _prepare(svc, monkeypatch, pattern=lambda i, c: (i + c) % 3)
+    _install_model(monkeypatch, n_val=90, n_test=27)
+    with caplog.at_level("INFO"):
+        summary = _run(svc.run(**_kwargs()))
+
+    lines = [_msg(r) for r in caplog.records if "测试集: AUC(ovr-macro)" in r.getMessage()]
+    assert len(lines) == 1, lines
+    assert "test 仅 27 行 < 3×10，样本量不足" in lines[0]
+    assert "3×20" not in lines[0]
+    assert summary["macro_unreliable_kind"] == "sample_size"
+
+
+def test_kind_total_branch_uses_min_count_argument():
+    """AC-3：总量分支必须用传入的 `min_count`，不能写死模块常量（M8 缺口）。"""
+    ts_mod = _load_module()
+    # 总量 40，三类都 < 20，但按 min_count=7 已达标 → 类失衡（写死 60 会误判 sample_size）
+    assert ts_mod._macro_unreliable_kind({0: 30, 1: 5, 2: 5}, min_count=7) == (
+        "class_imbalance"
+    )
+    # 同数据在默认阈值下总量 40 < 60 → 样本量不足
+    assert ts_mod._macro_unreliable_kind({0: 30, 1: 5, 2: 5}) == "sample_size"
+
+
+def test_kind_counts_only_classes_zero_to_two():
+    """AC-2：总量只统计 class0/1/2，越界键不得补足总量（M9 缺口）。"""
+    ts_mod = _load_module()
+    # 0..2 合计 59 < 60 → 样本量不足；若按 .values() 求和会得 159 → 误判类失衡
+    assert ts_mod._macro_unreliable_kind({0: 20, 1: 19, 2: 20, 3: 100}) == "sample_size"
+    assert ts_mod._macro_reliability({0: 20, 1: 19, 2: 20, 3: 100}) == (False, (1,))
 
 
 def test_artifact_macro_fields_survive_roundtrip_for_readers(tmp_path):
@@ -455,6 +545,7 @@ def test_val_sparse_but_test_healthy_does_not_warn(patched, monkeypatch, caplog)
     # 结论：不告警（旧版按 val 判会误报）
     assert summary["auc_macro_reliable"] is True
     assert summary["macro_unreliable_classes"] == []
+    assert summary["macro_unreliable_kind"] is None
     lines = [_msg(r) for r in caplog.records if "测试集: AUC(ovr-macro)" in r.getMessage()]
     assert len(lines) == 1, lines
     assert "不可靠" not in lines[0]
@@ -494,16 +585,47 @@ def test_log_threshold_comes_from_constant(patched, monkeypatch, caplog):
     assert "< 9）" in lines2[0], lines2[0]
 
 
-def test_run_lists_every_rare_class_in_order(patched, monkeypatch, caplog):
-    """多稀类：三类都 < 阈值时按 class0/1/2 顺序用「、」连接。"""
+def test_run_reports_sample_size_when_test_too_small(patched, monkeypatch, caplog):
+    """AC-2/AC-4（T4-5.1.3.1）：test 总量 < 3×阈值 → 只说样本量不足，不逐个点名。
+
+    test 27 行时「每类都 ≥20」结构性不可能（3×20=60），把结构性不足拆成
+    「class0/1/2 各 9 例」会把一个原因说成三个问题。
+    """
     svc = patched
-    # test 三类各 9 例（< 20）→ 三个都稀
     _prepare(svc, monkeypatch, pattern=lambda i, c: (i + c) % 3)
     _install_model(monkeypatch, n_val=90, n_test=27)
     with caplog.at_level("INFO"):
         summary = _run(svc.run(**_kwargs()))
 
     assert summary["macro_unreliable_classes"] == [0, 1, 2]
+    assert summary["macro_unreliable_kind"] == "sample_size"
+    assert summary["test_class_counts"] == {0: 9, 1: 9, 2: 9}
     lines = [_msg(r) for r in caplog.records if "测试集: AUC(ovr-macro)" in r.getMessage()]
     assert len(lines) == 1, lines
-    assert "class0 仅 9 例、class1 仅 9 例、class2 仅 9 例" in lines[0]
+    assert "test 仅 27 行 < 3×20，样本量不足" in lines[0]
+    assert "class0" not in lines[0]
+    assert "class1 仅" not in lines[0]
+    assert "class2 仅" not in lines[0]
+    meta = joblib.load(summary["model_path"])["metadata"]
+    assert meta["macro_unreliable_kind"] == "sample_size"
+
+
+def test_run_lists_rare_class_when_sample_size_is_sufficient(patched, monkeypatch, caplog):
+    """AC-3/AC-5：总量够（228 ≥ 60）但有稀类 → 归为类失衡，仍逐类点名。"""
+    svc = patched
+    _prepare(
+        svc,
+        monkeypatch,
+        pattern=lambda i, c: 1 if (i + c) % 30 == 0 else (2 if (i + c) % 2 else 0),
+        n_dates=120,
+    )
+    _install_model(monkeypatch, n_val=69, n_test=228)
+    with caplog.at_level("INFO"):
+        summary = _run(svc.run(**_kwargs(val_end=date(2026, 10, 31))))
+
+    assert summary["macro_unreliable_kind"] == "class_imbalance"
+    lines = [_msg(r) for r in caplog.records if "测试集: AUC(ovr-macro)" in r.getMessage()]
+    assert len(lines) == 1, lines
+    assert "class1 仅 8 例 < 20" in lines[0]
+    meta = joblib.load(summary["model_path"])["metadata"]
+    assert meta["macro_unreliable_kind"] == "class_imbalance"

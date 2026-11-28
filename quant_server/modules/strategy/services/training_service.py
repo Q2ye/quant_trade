@@ -76,6 +76,8 @@ NUM_CLASS = 3
 #: 判据取 test 而不是 val：宏平均就是在 test 上算的，判据必须与被标注对象同源（评审 F1）。
 #: 20 是经验值：低于它时单类 AUC 的抽样方差足以把宏平均拉偏 0.1 以上（T4-5.1 实测 11 例即发生）。
 MIN_CLASS_COUNT_FOR_MACRO = 20
+# T4-5.1.3.1：宏平均不可靠的两种成因（写进日志与工件，供按因处置）
+_MACRO_UNRELIABLE_KINDS = ("sample_size", "class_imbalance")
 
 
 def _assert_three_classes(model: Any) -> None:
@@ -152,6 +154,35 @@ def _test_auc(
 	return overall, _binary_auc(y, proba_pos)
 
 
+def _normalize_class_counts(counts: Any) -> Dict[int, int]:
+	"""类频归一（T4-5.1.3.1）：键 `int` 化、丢弃 `bool` 值、不可解析的项跳过。
+
+	`_macro_reliability` 与 `_macro_unreliable_kind` 共用这一份实现，避免
+	「判可靠」与「判成因」出现口径漂移。
+	"""
+	normalized: Dict[int, int] = {}
+	if hasattr(counts, "items"):
+		for raw_key, raw_value in counts.items():
+			if isinstance(raw_value, bool):
+				continue
+			try:
+				key = int(raw_key)
+				value = int(raw_value)
+			except (TypeError, ValueError, OverflowError):
+				continue
+			normalized[key] = value
+	return normalized
+
+
+def _rare_classes(normalized: Dict[int, int], min_count: int) -> Tuple[int, ...]:
+	"""返回三类中计数 `< min_count` 的类别（按类别升序）。
+
+	`_macro_reliability` 与 `_macro_unreliable_kind` **共用本函数**，
+	稀类规则只在这里维护一处（T4-5.1.3.1 评审 P2-1）。
+	"""
+	return tuple(cls for cls in range(NUM_CLASS) if normalized.get(cls, 0) < min_count)
+
+
 def _macro_reliability(
 	counts: Any, *, min_count: int = MIN_CLASS_COUNT_FOR_MACRO
 ) -> Tuple[bool, Tuple[int, ...]]:
@@ -167,19 +198,34 @@ def _macro_reliability(
 	* 计数缺失 / 非数值 / 键不可解析为 `int` 的类按 `0` 计（保守：宁可标不可靠，也不假装可信）；
 	* 负数保留原值，但必然判为稀类（默认阈值下与按 0 计等价；仅 `min_count <= 0` 时会不同）。
 	"""
-	normalized: Dict[int, int] = {}
-	if hasattr(counts, "items"):
-		for raw_key, raw_value in counts.items():
-			if isinstance(raw_value, bool):
-				continue
-			try:
-				key = int(raw_key)
-				value = int(raw_value)
-			except (TypeError, ValueError, OverflowError):
-				continue
-			normalized[key] = value
-	rare = [cls for cls in range(NUM_CLASS) if normalized.get(cls, 0) < min_count]
-	return (not rare), tuple(rare)
+	normalized = _normalize_class_counts(counts)
+	rare = _rare_classes(normalized, min_count)
+	return (not rare), rare
+
+
+def _macro_unreliable_kind(
+	counts: Any, *, min_count: int = MIN_CLASS_COUNT_FOR_MACRO
+) -> Optional[str]:
+	"""把「宏平均不可靠」细分为可直接处置的成因（T4-5.1.3.1）。
+
+	两类成因的处置完全不同，混成一句话会误导：
+
+	* `sample_size`：test 总行数 `< NUM_CLASS × min_count`——结构性不可能
+	  让每一类都达标，加样本才可能解决；此时逐个点名稀类会把一个结构性问题
+	  描述成三个独立问题。
+	* `class_imbalance`：总量够，但某一类正例仍偏少——需要采样/合并类/换指标。
+
+	可靠时返回 `None`。归一化（`_normalize_class_counts`）与稀类判定（`_rare_classes`）
+	都与 `_macro_reliability` 共用同一实现，改规则只需改一处。
+	"""
+	normalized = _normalize_class_counts(counts)
+	rare = _rare_classes(normalized, min_count)
+	if not rare:
+		return None
+	total = sum(normalized.get(cls, 0) for cls in range(NUM_CLASS))
+	if total < NUM_CLASS * min_count:
+		return "sample_size"
+	return "class_imbalance"
 
 
 def _clean_class_counts(raw: Any) -> Optional[Dict[int, int]]:
@@ -189,15 +235,8 @@ def _clean_class_counts(raw: Any) -> Optional[Dict[int, int]]:
 	"""
 	if raw is None or not hasattr(raw, "items"):
 		return None
-	out: Dict[int, int] = {}
-	for key, value in raw.items():
-		if isinstance(value, bool):
-			continue
-		try:
-			out[int(key)] = int(value)
-		except (TypeError, ValueError, OverflowError):
-			continue
-	return out
+	# 与 _macro_reliability / _macro_unreliable_kind 共用同一归一实现
+	return _normalize_class_counts(raw)
 
 
 def _clean_best_iteration(value: Any) -> Optional[int]:
@@ -269,6 +308,7 @@ def build_training_artifact(
 	auc_macro_reliable: Optional[bool] = None,
 	val_class_counts: Optional[Dict[int, int]] = None,
 	test_class_counts: Optional[Dict[int, int]] = None,
+	macro_unreliable_kind: Optional[str] = None,
 ) -> Dict[str, Any]:
 	"""组装训练产物（纯函数，便于单测锁定契约）。
 
@@ -327,6 +367,12 @@ def build_training_artifact(
 			),
 			"val_class_counts": _clean_class_counts(val_class_counts),
 			"test_class_counts": _clean_class_counts(test_class_counts),
+			# T4-5.1.3.1：不可靠成因（sample_size / class_imbalance / None）
+			"macro_unreliable_kind": (
+				macro_unreliable_kind
+				if macro_unreliable_kind in _MACRO_UNRELIABLE_KINDS
+				else None
+			),
 			"n_train": int(n_train),
 			"label_N": label_n,
 			"label_X": label_x,
@@ -701,8 +747,19 @@ class TrainingService:
             auc_macro_reliable, rare_classes = _macro_reliability(
                 test_counts, min_count=MIN_CLASS_COUNT_FOR_MACRO
             )
+            macro_kind = _macro_unreliable_kind(
+                test_counts, min_count=MIN_CLASS_COUNT_FOR_MACRO
+            )
             _macro_note = ""
-            if rare_classes:
+            if macro_kind == "sample_size":
+                # T4-5.1.3.1：样本量结构性不足时只报总量，不逐个点名稀类
+                _normalized_te = _normalize_class_counts(test_counts)
+                _total_te = sum(_normalized_te.get(c, 0) for c in range(NUM_CLASS))
+                _macro_note = (
+                    f"（宏平均不可靠：test 仅 {_total_te} 行 "
+                    f"< {NUM_CLASS}×{MIN_CLASS_COUNT_FOR_MACRO}，样本量不足）"
+                )
+            elif macro_kind == "class_imbalance":
                 _detail = "、".join(
                     f"class{c} 仅 {test_counts.get(c, 0)} 例" for c in rare_classes
                 )
@@ -753,6 +810,7 @@ class TrainingService:
                 auc_macro_reliable=auc_macro_reliable,
                 val_class_counts=val_counts,
                 test_class_counts=test_counts,
+                macro_unreliable_kind=macro_kind,
             )
             joblib.dump(artifact, model_path)
             # T4-6：登记工件（登记 ≠ 审批；审批用 scripts/ops/model_registry.py approve）
@@ -791,6 +849,7 @@ class TrainingService:
                 "auc_macro_reliable": auc_macro_reliable,
                 "val_class_counts": val_counts,
                 "test_class_counts": test_counts,
+                "macro_unreliable_kind": macro_kind,
                 "macro_unreliable_classes": list(rare_classes),
                 "features_n": len(feature_codes),
                 "n_samples": len(merged),

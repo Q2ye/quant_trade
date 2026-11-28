@@ -195,6 +195,7 @@ _EXPECTED_SUMMARY_KEYS = frozenset(
         "val_class_counts",
         "test_class_counts",
         "macro_unreliable_classes",
+    "macro_unreliable_kind",
         "features_n",
         "n_samples",
         "n_train",
