@@ -5,8 +5,15 @@
   "status": "DONE",
   "created": "2026-11-29",
   "updated": "2026-11-29",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "696b845"
+  ],
+  "scope": [
+    "docs/review/21-Python版本下限静态审计-2026-11.md",
+    "docs/review/18-二期可执行任务清单-2026-11.md",
+    "docs/09-交付记录/INDEX.md",
+    "docs/09-交付记录/REQ-20261129-t5351-py38-audit"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-29 00:40",
