@@ -5,7 +5,9 @@
   "status": "DONE",
   "created": "2026-11-28",
   "updated": "2026-11-28",
-  "commits": [],
+  "commits": [
+    "26cb288"
+  ],
   "scope": [],
   "approvals": {
     "S1": {
@@ -28,5 +30,6 @@
       "at": "2026-11-28 20:21",
       "note": "用户 m01561 授权完整权限、代批"
     }
-  }
+  },
+  "delivered_at": "2026-11-28"
 }
