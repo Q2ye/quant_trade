@@ -9,13 +9,17 @@ import {
 import strategyAPI from "@/api/strategy";
 import type { TrainResult, TrainStartResponse, TrainStatus } from "@/types";
 import FeatureSetSelector from "@/components/strategy/FeatureSetSelector.vue";
+import {
+  normalizeErrorMessage,
+  normalizeProgressPercent,
+  normalizeTrainStatus,
+} from "@/utils/train-status";
 
 const router = useRouter();
 
 const pageState = ref<"loading" | "data" | "error">("data");
 const training = ref(false);
 const taskId = ref<string | null>(null);
-const trainStatus = ref<"pending" | "running" | "completed" | "failed">("pending");
 const trainProgress = ref(0);
 const result = ref<TrainResult | null>(null);
 const errorMsg = ref("");
@@ -39,7 +43,6 @@ async function startTraining() {
   training.value = true;
   errorMsg.value = "";
   result.value = null;
-  trainStatus.value = "pending";
   trainProgress.value = 0;
   try {
     const res = await strategyAPI.trainLgbModel({
@@ -56,8 +59,7 @@ async function startTraining() {
       training.value = false;
       return;
     }
-    trainStatus.value = "running";
-    startPolling();
+      startPolling();
   } catch (e: any) {
     errorMsg.value = e?.message || "训练任务提交失败";
     training.value = false;
@@ -71,9 +73,10 @@ function startPolling() {
     try {
       const s = await strategyAPI.getTrainStatus(taskId.value);
       const d: TrainStatus = s; // getTrainStatus 已把 { data } 包装拆掉（T4-5.1.5.2 定型）
-      trainStatus.value = d.status || "running";
-      trainProgress.value = Math.round((d.progress ?? 0) * 100);
-      if (d.status === "completed") {
+      // T4-5.1.5.4：状态/进度/文案统一归一；未知状态不再继续轮询（否则 setInterval 永不停止）
+      const nextStatus = normalizeTrainStatus(d.status); // 归一后同时驱动进度与分支（原 trainStatus 只写不读，E8 已删）
+      trainProgress.value = normalizeProgressPercent(d.progress);
+      if (nextStatus === "completed") {
         result.value = d.result || {
           // 旧任务：摘要字段平铺在顶层（TrainStatus 已显式声明）。
           // 缺失一律保留 null（不放 0）——否则旧任务的特征数等会由「-」变成「0」，属行为回归。
@@ -86,8 +89,26 @@ function startPolling() {
         };
         stopPolling();
         training.value = false;
-      } else if (d.status === "failed") {
-        errorMsg.value = d.error_message || "训练失败";
+      } else if (nextStatus === "failed" || nextStatus === "unknown") {
+        // 归一函数按 unknown 收口，说明运行时确实可能出现契约外的值（含 null/空串/陌生字符串），
+        // 因此这里以 unknown 视图读取原值，避免类型层把「空串」判为不可能。
+        const rawStatus: unknown = d.status;
+        // T4-5.1.5.4（评审 F3）：只有字符串才拼进文案——对象会变 [object Object]、
+        // 空数组会变「训练状态异常（）」、空白串会带一串空格。
+        // 「缺失」（null/undefined/空白）与「异常」（非空字符串/非字符串脏值）分开报，便于排查。
+        const isStringStatus = typeof rawStatus === "string";
+        const rawText = isStringStatus ? rawStatus.trim() : "";
+        // 只有 null/undefined 与空白字符串算「缺失」；对象/数字等脏值算「异常」。
+        const missing = rawStatus == null || (isStringStatus && rawText === "");
+        const fallback =
+          nextStatus === "unknown"
+            ? missing
+              ? "训练状态缺失，已停止轮询"
+              : rawText
+                ? `训练状态异常（${rawText}），已停止轮询`
+                : "训练状态异常，已停止轮询"
+            : "训练失败";
+        errorMsg.value = normalizeErrorMessage(d.error_message, fallback);
         stopPolling();
         training.value = false;
       }
@@ -232,18 +253,18 @@ onUnmounted(stopPolling);
       <!-- Right: Results -->
       <n-card title="训练结果" size="small">
         <n-alert v-if="errorMsg" type="error" style="margin-bottom:12px" closable @close="errorMsg = ''">{{ errorMsg }}</n-alert>
-        <n-skeleton v-if="training" :repeat="4" text />
+        <div v-if="training" class="progress-row">
+          <n-progress
+            type="line"
+            :percentage="trainProgress"
+            indicator-placement="inside"
+            :height="20"
+            :border-radius="4"
+          />
+          <n-skeleton :repeat="4" text />
+        </div>
         <n-empty v-else-if="!result" description="配置参数后点击「开始训练」" />
         <template v-else>
-          <div class="progress-row" v-if="training && trainStatus === 'running'">
-            <n-progress
-              type="line"
-              :percentage="trainProgress"
-              :indicator-placement="'inside'"
-              :height="20"
-              :border-radius="4"
-            />
-          </div>
           <div class="metric-grid">
             <div class="metric">
               <span class="metric-label">AUC</span>

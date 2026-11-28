@@ -168,6 +168,11 @@ export interface TrainResult {
  */
 export interface TrainStatus {
   task_id: string;
+  /**
+   * 训练状态（后端只写 running/completed/failed，pending 为建表默认值）。
+   * 类型按契约声明为非空联合；运行时空值/陌生值由 `normalizeTrainStatus` 防御性收口
+   * （见 `src/utils/train-status.ts`），不因此把类型放宽成 `string`。
+   */
   status: "pending" | "running" | "completed" | "failed";
   progress?: number | null; // 0~1（后端可能给 null）
   model_path?: string | null; // 后端该列可空

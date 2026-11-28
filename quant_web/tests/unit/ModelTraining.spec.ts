@@ -67,6 +67,16 @@ function mountPage(): Wrapper {
   });
 }
 
+function progressPercentage(wrapper: Wrapper): number | undefined {
+  const bar = wrapper.findComponent({ name: "NProgress" });
+  return bar.exists() ? (bar.props("percentage") as number | undefined) : undefined;
+}
+
+function errorText(wrapper: Wrapper): string {
+  const alert = wrapper.find(".NAlert");
+  return alert.exists() ? alert.text() : "";
+}
+
 function metricValue(wrapper: Wrapper, label: string): string {
   const metrics = wrapper.findAll(".metric");
   for (const m of metrics) {
@@ -172,6 +182,66 @@ describe("ModelTraining 结果页（T4-5.1.5）", () => {
     for (const label of ["AUC", "最佳阈值", "胜率", "测试信号数", "特征数", "样本数", "训练样本"]) {
       expect(metricValue(wrapper, label)).toBe("-");
     }
+  });
+
+  it("progress 越界（1.5）时进度条钳制到 100，不出现 150", async () => {
+    // T4-5.1.5.4 AC-6：归一函数钳制的页面级证据
+    const wrapper = await runToCompleted({ status: "running", progress: 1.5 });
+    expect(progressPercentage(wrapper)).toBe(100);
+  });
+
+  it("failed 时保留后端错误文案，不回落到通用提示", async () => {
+    // 评审 F1：把 normalizeErrorMessage(d.error_message, …) 改成 (undefined, …) 时此例必须红
+    const wrapper = await runToCompleted({ status: "failed", error_message: "显存不足" });
+    expect(errorText(wrapper)).toContain("显存不足");
+    expect(errorText(wrapper)).not.toContain("训练失败");
+    expect(progressPercentage(wrapper)).toBeUndefined();
+    wrapper.unmount();
+  });
+
+  it("failed 且文案为空白时回落到通用提示", async () => {
+    const wrapper = await runToCompleted({ status: "failed", error_message: "   " });
+    expect(errorText(wrapper)).toContain("训练失败");
+    wrapper.unmount();
+  });
+
+  it("训练中进度按真实比率渲染（非边界值，防止模板硬编码 100）", async () => {
+    // 评审 F1/F2：把 :percentage 写死成 100 时此例必须红
+    const wrapper = await runToCompleted({ status: "running", progress: 0.62 });
+    expect(progressPercentage(wrapper)).toBe(62);
+    wrapper.unmount();
+  });
+
+  it("陌生状态是对象时文案不出现 [object Object]", async () => {
+    // 评审 F3：String(rawStatus) 会把对象拼成 [object Object] 或空括号
+    const wrapper = await runToCompleted({ status: { weird: true }, progress: 0.1 });
+    const text2 = errorText(wrapper);
+    expect(text2).toContain("训练状态异常");
+    expect(text2).not.toContain("[object Object]");
+    expect(text2).not.toContain("（）");
+    wrapper.unmount();
+  });
+
+  it("status 缺失时停止轮询并给出可读原因（不再永久轮询）", async () => {
+    // T4-5.1.5.4 AC-7：原实现用 `d.status || "running"` 显示、却用原值判断分支 → 永不停止
+    const wrapper = await runToCompleted({ status: null, progress: 0.2 });
+    // 转失败后训练态结束：进度条卸载、改由 error alert 承载原因
+    expect(progressPercentage(wrapper)).toBeUndefined();
+    expect(errorText(wrapper)).toContain("训练状态缺失");
+    const callsAfterFirstPoll = getTrainStatus.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(6000);
+    await flushPromises();
+    expect(getTrainStatus.mock.calls.length).toBe(callsAfterFirstPoll); // 轮询已停
+  });
+
+  it("status 大写（COMPLETED）仍走完成分支，而不是继续轮询", async () => {
+    // T4-5.1.5.4 AC-8：大小写归一后仍识别为 completed
+    const wrapper = await runToCompleted({ status: "COMPLETED", result: FULL_RESULT });
+    expect(metricValue(wrapper, "树数")).toBe("8");
+    const callsAfterFirstPoll = getTrainStatus.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(6000);
+    await flushPromises();
+    expect(getTrainStatus.mock.calls.length).toBe(callsAfterFirstPoll);
   });
 
   it("旧任务 result 缺失时两个指标都显示 -（兜底对象含键）", async () => {
