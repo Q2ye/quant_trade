@@ -768,6 +768,8 @@ class TrainingService:
                         "threshold": float(best_t),
                         "train_end": str(train_end),
                         "val_end": str(val_end),
+                        # T4-5.1.4：登记载荷带上模型复杂度，便于按 best_iteration 筛工件
+                        "best_iteration": best_iteration,
                     },
                 )
                 logger.info("模型已登记: id=%s file=%s", _entry["id"], model_path.name)
