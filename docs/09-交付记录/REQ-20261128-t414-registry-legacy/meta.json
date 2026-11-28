@@ -5,8 +5,15 @@
   "status": "DONE",
   "created": "2026-11-28",
   "updated": "2026-11-28",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "f122246"
+  ],
+  "scope": [
+    "quant_server/scripts/ops/model_registry.py",
+    "quant_server/tests/scripts/test_ops_model_registry_fmt.py",
+    "docs/review/18-二期可执行任务清单-2026-11.md",
+    "docs/09-交付记录/INDEX.md"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-28 22:31",
