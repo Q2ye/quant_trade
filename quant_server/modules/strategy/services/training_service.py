@@ -146,6 +146,51 @@ def _test_auc(
 	return overall, _binary_auc(y, proba_pos)
 
 
+def _clean_best_iteration(value: Any) -> Optional[int]:
+	"""工件侧二次防御：非整数 / bool / 负数 / 非有限一律记 `None`。"""
+	if value is None or isinstance(value, bool):
+		return None
+	if isinstance(value, float) and not math.isfinite(value):
+		return None
+	try:
+		ivalue = int(value)
+	except (TypeError, ValueError, OverflowError):
+		return None
+	if ivalue <= 0:
+		return None
+	return ivalue
+
+
+def _best_iteration_of(model: Any) -> Optional[int]:
+	"""读取模型实际训练的树数（T4-5.1.2）。
+
+	注意 LightGBM 的约定：**未启用早停时 `best_iteration_` 并不缺失，而是等于 0**，
+	因此 0 与负数一样视为「没有真实树数」——不写 0、不猜，交给上层回退或记 None。
+
+	LightGBM 早停后会给出 `best_iteration_`（真实树数）；**未启用早停时该属性存在且
+	等于 0**（实测 lightgbm 4.x：无早停 `best_iteration_=0, n_estimators_=50`），此时按
+	「没有真实树数」处理、退回 `n_estimators_`。两者都取不到、或取到脏值（bool /
+	非正数 / 非有限 / 不可转整）时返回 `None` —— 不猜、不写 0，避免把「未知」记成
+	「零棵树」，也避免把「50 棵树」记成「0 棵树」。
+
+	纯粹读取，不改模型状态，也不参与任何训练决策。
+	"""
+	for attr in ("best_iteration_", "n_estimators_"):
+		value = getattr(model, attr, None)
+		if value is None or isinstance(value, bool):
+			continue
+		if isinstance(value, float) and not math.isfinite(value):
+			continue
+		try:
+			ivalue = int(value)
+		except (TypeError, ValueError, OverflowError):
+			continue
+		if ivalue <= 0:
+			continue
+		return ivalue
+	return None
+
+
 def build_training_artifact(
 	*,
 	model: Any,
@@ -166,6 +211,7 @@ def build_training_artifact(
 	label_x: float,
 	label_y: float,
 	impute_medians: Optional[Dict[str, float]] = None,
+	best_iteration: Optional[int] = None,
 ) -> Dict[str, Any]:
 	"""组装训练产物（纯函数，便于单测锁定契约）。
 
@@ -175,6 +221,9 @@ def build_training_artifact(
 	T5-3.3：`impute_medians` 是**新增**契约键（特征码 → 原始量纲中位数），
 	供推理侧复现训练时的填充口径。缺省 `None` → `{}`，保证旧调用方与旧工件兼容
 	（旧工件没有该键时，推理侧退回 0.0 填充并提示一次）。
+
+	T4-5.1.2：`metadata["best_iteration"]` 记录实际训练的树数（早停后的真实值），
+	缺省 `None` —— 旧调用方、旧工件、未启用早停的模型都安全。
 	"""
 	lt = label_type_of(int(num_class))
 	if lt != LABEL_TYPE_TERNARY:
@@ -211,6 +260,7 @@ def build_training_artifact(
 			"label_type": lt,
 			"features_n": int(features_n),
 			"impute_filled_n": len(medians),
+			"best_iteration": _clean_best_iteration(best_iteration),
 			"n_train": int(n_train),
 			"label_N": label_n,
 			"label_X": label_x,
@@ -584,6 +634,13 @@ class TrainingService:
             logloss_val = float(
                 model.best_score_["valid_0"]["multi_logloss"]
             ) if model.best_score_ else 0.0
+            best_iteration = _best_iteration_of(model)
+            logger.info(
+                "模型复杂度: best_iteration=%s / n_estimators=%s / n_train=%d",
+                best_iteration,
+                getattr(model, "n_estimators_", None),
+                len(X_tr),
+            )
             artifact = build_training_artifact(
                 model=model,
                 feature_names=feature_codes,
@@ -603,6 +660,7 @@ class TrainingService:
                 label_n=label_N,
                 label_x=label_X,
                 label_y=label_Y,
+                best_iteration=best_iteration,
             )
             joblib.dump(artifact, model_path)
             # T4-6：登记工件（登记 ≠ 审批；审批用 scripts/ops/model_registry.py approve）
@@ -635,6 +693,7 @@ class TrainingService:
                 "label_distribution": _dist,
                 "label_type": artifact["label_type"],
                 "threshold": float(best_t),
+                "best_iteration": best_iteration,
                 "features_n": len(feature_codes),
                 "n_samples": len(merged),
                 "test_signals": int(n_te),
