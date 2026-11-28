@@ -5,8 +5,15 @@
   "status": "DONE",
   "created": "2026-11-28",
   "updated": "2026-11-28",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "ddec650"
+  ],
+  "scope": [
+    "quant_web/src/views/StrategyCenter/Build/ModelTraining.vue",
+    "quant_web/tests/unit/ModelTraining.spec.ts",
+    "docs/review/18-二期可执行任务清单-2026-11.md",
+    "docs/09-交付记录/INDEX.md"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-28 16:34",
