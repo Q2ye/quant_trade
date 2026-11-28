@@ -5,8 +5,15 @@
   "status": "DONE",
   "created": "2026-11-28",
   "updated": "2026-11-28",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "a54511d"
+  ],
+  "scope": [
+    "quant_server/modules/strategy/services/training_service.py",
+    "quant_web/src/views/StrategyCenter/Build/ModelTraining.vue",
+    "quant_server/tests/modules/test_strategy/test_training_summary_n_train.py",
+    "quant_web/tests/unit/ModelTraining.spec.ts"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-28 15:28",
