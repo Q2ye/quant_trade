@@ -1,32 +1,40 @@
 {
-  "req": "REQ-20261128-t533-impute-align",
-  "title": "T5-3.3 训练/推理缺失填充口径对齐（训练段中位数落工件）",
-  "tier": "T2",
-  "status": "DONE",
-  "created": "2026-11-28",
-  "updated": "2026-11-28",
-  "commits": [],
-  "scope": [],
-  "approvals": {
-    "S1": {
-      "at": "2026-11-28 00:53",
-      "note": "用户 m01561 授权完整权限、代批"
-    },
-    "S2": {
-      "at": "2026-11-28 00:54",
-      "note": "用户 m01561 授权完整权限、代批"
-    },
-    "S3": {
-      "at": "2026-11-28 00:57",
-      "note": "用户 m01561 授权完整权限、代批"
-    },
-    "S4": {
-      "at": "2026-11-28 10:33",
-      "note": "用户 m01561 授权完整权限、代批"
-    },
-    "S5": {
-      "at": "2026-11-28 10:33",
-      "note": "用户 m01561 授权完整权限、代批"
-    }
+ "req": "REQ-20261128-t533-impute-align",
+ "title": "T5-3.3 训练/推理缺失填充口径对齐（训练段中位数落工件）",
+ "tier": "T2",
+ "status": "DONE",
+ "created": "2026-11-28",
+ "updated": "2026-11-28",
+ "commits": [
+  "8bff8ce"
+ ],
+ "scope": [
+  "quant_server/modules/strategy/services/training_service.py",
+  "quant_server/modules/strategy/strategies/etf/bottom_strategy.py",
+  "quant_server/scripts/backtest/backtest_etf_bottom.py",
+  "quant_server/tests/modules/test_strategy/test_training_imputation_pit.py",
+  "quant_server/tests/modules/test_strategy/test_training_impute_medians.py"
+ ],
+ "approvals": {
+  "S1": {
+   "at": "2026-11-28 00:53",
+   "note": "用户 m01561 授权完整权限、代批"
+  },
+  "S2": {
+   "at": "2026-11-28 00:54",
+   "note": "用户 m01561 授权完整权限、代批"
+  },
+  "S3": {
+   "at": "2026-11-28 00:57",
+   "note": "用户 m01561 授权完整权限、代批"
+  },
+  "S4": {
+   "at": "2026-11-28 10:33",
+   "note": "用户 m01561 授权完整权限、代批"
+  },
+  "S5": {
+   "at": "2026-11-28 10:33",
+   "note": "用户 m01561 授权完整权限、代批"
   }
+ }
 }
