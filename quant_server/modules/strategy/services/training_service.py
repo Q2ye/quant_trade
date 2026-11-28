@@ -160,11 +160,16 @@ def build_training_artifact(
 	label_n: int,
 	label_x: float,
 	label_y: float,
+	impute_medians: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
 	"""组装训练产物（纯函数，便于单测锁定契约）。
 
 	`num_class` 必须是 3：本 REQ 的契约是"训练目标=三分类"，若模型只产出 2 列概率
 	说明训练参数被覆盖回二分类，此时直接失败而不是产出语义错乱的工件。
+
+	T5-3.3：`impute_medians` 是**新增**契约键（特征码 → 原始量纲中位数），
+	供推理侧复现训练时的填充口径。缺省 `None` → `{}`，保证旧调用方与旧工件兼容
+	（旧工件没有该键时，推理侧退回 0.0 填充并提示一次）。
 	"""
 	lt = label_type_of(int(num_class))
 	if lt != LABEL_TYPE_TERNARY:
@@ -172,10 +177,19 @@ def build_training_artifact(
 			f"训练目标要求三分类，但模型输出 {num_class} 列概率（label_type={lt}）"
 		)
 	dist = label_dist if label_dist is not None else {}
+	medians: Dict[str, float] = {}
+	for _code, _value in (impute_medians or {}).items():
+		try:
+			_fv = float(_value)
+		except (TypeError, ValueError):
+			continue
+		if math.isfinite(_fv):
+			medians[str(_code)] = _fv
 	return {
 		"model": model,
 		"feature_names": list(feature_names),
 		"scaler_params": scaler_params,
+		"impute_medians": medians,
 		"threshold": float(threshold),
 		"label_type": lt,
 		"num_class": int(num_class),
@@ -191,6 +205,7 @@ def build_training_artifact(
 			"label_distribution": dist,
 			"label_type": lt,
 			"features_n": int(features_n),
+			"impute_filled_n": len(medians),
 			"n_train": int(n_train),
 			"label_N": label_n,
 			"label_X": label_x,
@@ -248,14 +263,23 @@ def _impute_within_splits(
     frame: "pd.DataFrame",
     masks: "Dict[str, pd.Series]",
     feature_codes: "List[str]",
-) -> "Dict[str, pd.DataFrame]":
+) -> "Tuple[Dict[str, pd.DataFrame], Dict[str, float]]":
     """逐段前向填充 + 训练段中位数补缺（T5-3 / 17 号 §3-2）。
 
     原实现 `ffill().bfill()` 在切分**之前**对全量数据双向填充，`bfill` 会用未来值
     回填缺失（训练集因此看到未来），且 `fillna(X.median())` 的中位数含验证/测试集。
     现在：
       1. 每段内部按 `ts_code` 只做 `ffill()`（不 bfill，段与段之间不动），
-      2. 中位数只在训练段计算，验证/测试段沿用同一中位数（线上也是固定 0 填充，不再二次拟合）。
+      2. 中位数只在训练段计算，验证/测试段沿用同一中位数。
+
+    T5-3.3：同时把训练段中位数**返回给调用方**，由训练产物携带到推理侧——
+    在此之前线上推理用 0.0 填充缺失，与训练口径不一致（训练/推理分布漂移）。
+    返回的中位数字典只保留**有限值**：某特征在训练段全 NaN 时其中位数是 NaN，
+    不落该键（保持现有的「不填充」行为）。
+
+    Returns:
+        (parts, medians)：`parts` 为三段已填充的帧；`medians` 为
+        「特征码 → 原始量纲中位数」，只含有限值。
     """
     parts: Dict[str, pd.DataFrame] = {}
     for name, mask in masks.items():
@@ -271,7 +295,15 @@ def _impute_within_splits(
     for name, part in parts.items():
         part[list(feature_codes)] = part[list(feature_codes)].fillna(train_median)
         parts[name] = part
-    return parts
+    medians: Dict[str, float] = {}
+    for code, value in train_median.items():
+        try:
+            fv = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(fv):
+            medians[str(code)] = fv
+    return parts, medians
 
 
 class TrainingService:
@@ -464,7 +496,7 @@ class TrainingService:
             _td = pd.to_datetime(merged["trade_date"]).dt.date
             _in_span = _td <= val_end
             dropped = int((_in_span & ~masks["train"] & ~masks["val"]).sum())
-            parts = _impute_within_splits(frame, masks, feature_codes)
+            parts, impute_medians = _impute_within_splits(frame, masks, feature_codes)
             empty = [name for name, part in parts.items() if part.empty]
             if empty:
                 raise ValueError(f"切分后无样本的段: {empty}（检查 train_end/val_end 与数据区间）")
@@ -540,6 +572,7 @@ class TrainingService:
                 model=model,
                 feature_names=feature_codes,
                 scaler_params={"mu": scaler.mean_.tolist(), "sigma": scaler.scale_.tolist()},
+                impute_medians=impute_medians,
                 threshold=float(best_t),
                 label_dist=_dist,
                 num_class=int(proba_te_full.shape[1]),

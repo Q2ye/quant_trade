@@ -140,6 +140,40 @@ async def load_data(conn, feature_names, start, end):
     return factor_data, price_data
 
 
+def sanitize_impute_medians(raw, feature_names):
+    """净化工件中的填充中位数（T5-3.3）：只留 `feature_names` 内、有限的浮点值。"""
+    if not isinstance(raw, dict) or not feature_names:
+        return {}
+    allowed = set(feature_names)
+    out = {}
+    for key, value in raw.items():
+        code = str(key)
+        if code not in allowed or isinstance(value, bool):
+            continue
+        try:
+            fv = float(value)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(fv):
+            out[code] = fv
+    return out
+
+
+def fill_missing(farr, feature_names, impute_medians):
+    """按特征逐列填充缺失：有中位数用中位数，否则 0.0（T5-3.3）。
+
+    与 `LightGBMBottomStrategy._predict` 的填充口径必须一致，
+    否则冒烟结果与实盘信号不可比。
+    """
+    out = np.array(farr, dtype=np.float64, copy=True)
+    for idx, code in enumerate(feature_names):
+        if not np.isnan(out[idx]):
+            continue
+        med = impute_medians.get(code) if impute_medians else None
+        out[idx] = 0.0 if med is None else float(med)
+    return out
+
+
 def standardize(features, mu, sigma):
     """标准化特征向量"""
     if mu and sigma:
@@ -196,6 +230,13 @@ def run_backtest(model, feature_names, scaler, factor_data, price_data, threshol
         if EXTREME_FILTER_ENABLED: filters.append("P5-extreme")
         logger.info("优化开关: %s", ", ".join(filters))
 
+    # T5-3.3：工件里的训练段中位数（旧工件为空 → 缺失填 0.0）
+    impute_medians = sanitize_impute_medians(artifact.get("impute_medians"), feature_names)
+    if impute_medians:
+        logger.info("缺失填充: 使用工件中位数 %d/%d 个特征", len(impute_medians), len(feature_names))
+    else:
+        logger.info("缺失填充: 工件无 impute_medians（旧工件）→ 0.0")
+
     # 生成每日信号
     predictions = []  # [(date, ts_code, proba, close)]
     for td in all_dates:
@@ -209,7 +250,9 @@ def run_backtest(model, feature_names, scaler, factor_data, price_data, threshol
             farr = np.array(fvals, dtype=np.float64)
             if np.isnan(farr).mean() > 0.5:  # >50% NaN → skip
                 continue
-            farr = np.nan_to_num(farr, nan=0.0)
+            # T5-3.3：缺失按「训练段中位数」填充（与实盘推理同口径）；
+            # 旧 v1 工件不带 impute_medians → 逐位退回 0.0（改动前行为）。
+            farr = fill_missing(farr, feature_names, impute_medians)
             farr = standardize(farr.reshape(1, -1), mu, sigma)
             proba = model.predict_proba(farr)[0, 1]
             close = price_data[pkey]["close"]

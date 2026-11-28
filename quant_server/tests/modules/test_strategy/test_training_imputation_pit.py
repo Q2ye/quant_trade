@@ -24,7 +24,7 @@ def _frame() -> pd.DataFrame:
 def test_impute_never_backfills_across_split() -> None:
     frame = _frame()
     masks = ts._split_masks(frame["trade_date"], frame["trade_date"], date(2024, 1, 31), date(2024, 2, 29))
-    parts = ts._impute_within_splits(frame, masks, ["f1"])
+    parts, _medians = ts._impute_within_splits(frame, masks, ["f1"])
 
     train_vals = parts["train"]["f1"].tolist()
     # 训练段首日 NaN 只能被中位数补（训练段中位 = 5.0），绝不能变成 val 段的 99
@@ -46,7 +46,7 @@ def test_impute_does_not_backfill_inside_split() -> None:
         }
     )
     masks = ts._split_masks(frame["trade_date"], frame["trade_date"], date(2024, 1, 31), date(2024, 2, 29))
-    parts = ts._impute_within_splits(frame, masks, ["f1"])
+    parts, _medians = ts._impute_within_splits(frame, masks, ["f1"])
 
     assert parts["train"]["f1"].tolist() == [15.0, 15.0, 10.0, 20.0]
 
@@ -61,7 +61,7 @@ def test_imputed_value_comes_from_train_median_not_global() -> None:
         }
     )
     masks = ts._split_masks(frame["trade_date"], frame["trade_date"], date(2024, 1, 10), date(2024, 2, 29))
-    parts = ts._impute_within_splits(frame, masks, ["f1"])
+    parts, _medians = ts._impute_within_splits(frame, masks, ["f1"])
 
     # 训练段 [10, 10, 100] 中位数 = 10；若误用三段拼接的全量中位数（10 与 100 -> 55），
     # 首行会被填成 55 —— 这里必须看到 10。

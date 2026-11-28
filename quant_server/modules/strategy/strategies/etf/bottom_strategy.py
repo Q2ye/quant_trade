@@ -125,6 +125,10 @@ class LightGBMBottomStrategy(BaseStrategy):
         self.feature_names: List[str] = []
         self.scaler_mu: List[float] = []
         self.scaler_sigma: List[float] = []
+        # T5-3.3：训练段中位数（特征码 → 原始量纲中位数），随工件下发；空表示旧工件
+        self.impute_medians: Dict[str, float] = {}
+        self._impute_notice_logged = False
+        self._fill_fail_notice_logged = False
         self._factor_cache: Dict[str, Dict[str, Dict[str, float]]] = {}
         self._data_cache: Dict[str, List[BarData]] = {}
         self._position_entry: Dict[str, tuple] = {}
@@ -154,6 +158,28 @@ class LightGBMBottomStrategy(BaseStrategy):
         d["top_probas"] = sorted(d["top_probas"], key=lambda x: -x[1])[:5]
         self._diag = self._reset_diag()
         return d
+
+    def _sanitize_impute_medians(self, raw: Any) -> Dict[str, float]:
+        """净化工件里的填充中位数（T5-3.3）。
+
+        只保留：键在 `feature_names` 内、值可转 float 且有限。其余静默丢弃——
+        填充值会直接进入模型输入，不能被脏值污染。
+        """
+        if not isinstance(raw, dict) or not self.feature_names:
+            return {}
+        allowed = set(self.feature_names)
+        out: Dict[str, float] = {}
+        for key, value in raw.items():
+            code = str(key)
+            if code not in allowed or isinstance(value, bool):
+                continue
+            try:
+                fv = float(value)
+            except (TypeError, ValueError):
+                continue
+            if np.isfinite(fv):
+                out[code] = fv
+        return out
 
     def on_init(self) -> None:
         etf_pool = self.parameters.get("etf_pool") or []
@@ -213,6 +239,19 @@ class LightGBMBottomStrategy(BaseStrategy):
         s = artifact.get("scaler_params", {})
         self.scaler_mu = s.get("mu", [])
         self.scaler_sigma = s.get("sigma", [])
+        self.impute_medians = self._sanitize_impute_medians(artifact.get("impute_medians"))
+        if self.impute_medians:
+            logger.info(
+                "[%s] 缺失填充中位数已加载: %d/%d 个特征（工件 %s）",
+                self.name, len(self.impute_medians), len(self.feature_names),
+                Path(model_path).name,
+            )
+        else:
+            logger.info(
+                "[%s] 工件未携带 impute_medians（旧工件）: 缺失仍按 0.0 填充；"
+                "与训练侧「训练段中位数」口径不一致，重训后自动对齐",
+                self.name,
+            )
         saved_t = artifact.get("threshold")
         if saved_t is not None and self.parameters["threshold"] == self.DEFAULT_PARAMS["threshold"]:
             t = float(saved_t)
@@ -492,7 +531,22 @@ class LightGBMBottomStrategy(BaseStrategy):
             # 避免低数据量 ETF 用 0 填充污染概率
             if nmask.mean() > 0.5:
                 return None
-            if nmask.any(): features[0, nmask] = 0.0
+            if nmask.any():
+                # T5-3.3：填充失败不能静默变成「无信号」——单独兜住，
+                # 打 WARNING 后按改动前的 0.0 口径继续预测。
+                try:
+                    self._fill_missing(features, nmask)
+                except Exception as exc:  # noqa: BLE001 - 兜底只为不丢信号
+                    # 同一实例只提示一次：系统性异常时按 bar 刷屏会淹没决策日志
+                    if not self._fill_fail_notice_logged:
+                        self._fill_fail_notice_logged = True
+                        codes = [self.feature_names[i] for i in np.flatnonzero(nmask)]
+                        logger.warning(
+                            "[%s] 缺失填充失败，本次按 0.0 填充后继续预测: %s（特征=%s）；"
+                            "同类失败后续不再重复提示",
+                            self.name, str(exc)[:200], ",".join(codes[:10]),
+                        )
+                    features[0, nmask] = 0.0
             if self.scaler_mu and self.scaler_sigma:
                 features[0] = (features[0] - np.array(self.scaler_mu)) / (np.array(self.scaler_sigma) + 1e-8)
             # 2026-08 修复：旧模型工件按 DataFrame（带特征名）拟合，numpy 输入触发
@@ -511,6 +565,27 @@ class LightGBMBottomStrategy(BaseStrategy):
         except Exception as e:
             logger.error("[%s] 预测失败: %s", self.name, str(e)[:200])
             return None
+
+    def _fill_missing(self, features, nmask) -> None:
+        """用训练段中位数填充缺失列（T5-3.3），旧工件退回 0.0 且只提示一次。"""
+        used_median = 0
+        filled_zero = 0
+        for idx in np.flatnonzero(nmask):
+            code = self.feature_names[idx]
+            med = self.impute_medians.get(code)
+            if med is None:
+                features[0, idx] = 0.0
+                filled_zero += 1
+            else:
+                features[0, idx] = med
+                used_median += 1
+        if filled_zero and not self._impute_notice_logged:
+            self._impute_notice_logged = True
+            logger.info(
+                "[%s] 缺失填充回退 0.0（无训练段中位数）: 本次 %d 个特征，"
+                "中位数可用 %d 个",
+                self.name, filled_zero, used_median,
+            )
 
     def _calc_weight(self, regime: int) -> float:
         """v9: 目标仓位框架——regime 目标总仓位均分给候选（替代 v5 概率边际，解决资金闲置）"""
