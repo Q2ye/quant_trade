@@ -5,8 +5,16 @@
   "status": "DONE",
   "created": "2026-11-28",
   "updated": "2026-11-29",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "c205ded"
+  ],
+  "scope": [
+    "quant_server/pyproject.toml",
+    "quant_server/tests/modules/test_strategy/test_training_imputation_pit.py",
+    "docs/09-交付记录/REQ-20261128-t535-toml-baseline",
+    "docs/review/18-二期可执行任务清单-2026-11.md",
+    "docs/09-交付记录/INDEX.md"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-28 23:55",
