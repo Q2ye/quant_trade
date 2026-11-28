@@ -128,19 +128,31 @@ describe("ModelTraining 结果页（T4-5.1.5）", () => {
     expect(metricValue(wrapper, "样本数")).toBe("825");
   });
 
-  it("best_iteration=0（未启用早停）时回退到 n_estimators", async () => {
+  it("best_iteration=0 时不再回退 n_estimators（后端已回退，前端单源）", async () => {
+    // T4-5.1.5.1：后端 `_best_iteration_of` 已把 0 回退成 n_estimators_，
+    // 所以 summary 里不会出现 best_iteration=0；即便人为响应带 n_estimators，也不得采用。
     const wrapper = await runToCompleted({
       status: "completed",
       result: { ...FULL_RESULT, best_iteration: 0, n_estimators: 500 },
     });
-    expect(metricValue(wrapper, "树数")).toBe("500");
+    expect(metricValue(wrapper, "树数")).toBe("-");
   });
 
-  it("best_iteration 与 n_estimators 都缺失时显示 -", async () => {
+  it("best_iteration 是非数字（字符串）时不渲染为树数", async () => {
+    // T4-5.1.5.1 评审 F4：类型守卫 `typeof bi === "number"` 必须有用例守护，
+    // 否则放宽成 Number(bi) 也能全绿（M9 变异存活）。
+    const wrapper = await runToCompleted({
+      status: "completed",
+      result: { ...FULL_RESULT, best_iteration: "8" },
+    });
+    expect(metricValue(wrapper, "树数")).toBe("-");
+  });
+
+  it("best_iteration 缺失时显示 -（响应仍带 n_estimators 也不用）", async () => {
     const result: Record<string, unknown> = { ...FULL_RESULT };
     delete result.best_iteration;
-    delete result.n_estimators;
     const wrapper = await runToCompleted({ status: "completed", result });
+    expect(result.n_estimators).toBe(2000);
     expect(metricValue(wrapper, "树数")).toBe("-");
   });
 

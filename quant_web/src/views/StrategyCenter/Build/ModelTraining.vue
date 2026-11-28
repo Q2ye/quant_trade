@@ -97,12 +97,14 @@ function stopPolling() {
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
 }
 
-/** 树数：早停后的真实树数；未启用早停（best_iteration 为 0/缺失）时回退 n_estimators */
+/**
+ * 树数：早停后的真实树数，**单源**取自 `result.best_iteration`（T4-5.1.5.1）。
+ * 后端 `_best_iteration_of` 已把 0 回退成 `n_estimators_`，故这里不会再拿到 0；
+ * 缺失（旧任务）时返回 null → 渲染 `-`。不再读 `n_estimators`（summary 从不含该键，属死分支）。
+ */
 const treeCount = computed(() => {
   const bi = result.value?.best_iteration;
-  if (typeof bi === "number" && bi > 0) return bi;
-  const ne = result.value?.n_estimators;
-  return typeof ne === "number" && ne > 0 ? ne : null;
+  return typeof bi === "number" && bi > 0 ? bi : null;
 });
 
 /** 特征重要性 Top5（归一化为百分比条） */
