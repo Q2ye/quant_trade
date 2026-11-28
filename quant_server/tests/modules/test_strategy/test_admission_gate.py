@@ -8,6 +8,8 @@
 """
 import asyncio
 import json
+import os
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -17,6 +19,41 @@ from modules.strategy.services import admission_gate as ag
 from modules.strategy.services.execution_service import ExecutionService
 
 STRATEGY_ID = "11111111-2222-3333-4444-555555555555"
+
+# 仓库根（quant_server 的上一级）：用于构造「确保在仓外」的临时路径
+_REPO_ROOT = Path(__file__).resolve().parents[3].parent
+
+
+def _outside_root() -> Path:
+    """返回系统临时目录；若它落在仓库内则 skip（无法构造仓外路径）。
+
+    刻意**不**回落到 HOME / 盘符根：在受限环境（如 CI 的只读家目录、沙箱）
+    往这些位置写临时目录会被阻塞，用 skip 把「环境不允许」显式暴露出来，
+    比让用例假失败或长时间挂起更可控。
+    """
+    resolved = Path(tempfile.gettempdir()).resolve()
+    inside = resolved == _REPO_ROOT or _REPO_ROOT in resolved.parents
+    if inside or not resolved.is_dir():
+        pytest.skip(
+            f"系统临时目录不可用于构造仓外路径（{resolved}，仓库根：{_REPO_ROOT}）"
+        )
+    return resolved
+
+
+def _outside_repo_dir() -> Path:
+    """返回一个**确定在仓库外**的临时目录。
+
+    T4-5.1.5.3：原先直接用 pytest 的 ``tmp_path`` 当「仓外路径」，
+    但 basetemp 一旦落在仓库内（如 ``quant_server/pytest-of-*``），
+    这个「仓外」文件实际在仓内 → 准入门判 ok=True → 用例假失败。
+    这里改从 ``_outside_root()`` 造目录，与 basetemp / TEMP 的位置都解耦。
+    """
+    try:
+        return Path(
+            tempfile.mkdtemp(prefix="admission-outside-", dir=str(_outside_root()))
+        )
+    except OSError as exc:  # 临时目录不可写/不存在：同一策略——显式 skip
+        pytest.skip(f"无法在系统临时目录下创建目录（{exc}）")
 
 
 def _valid_record(strategy_id: str = STRATEGY_ID) -> dict:
@@ -327,19 +364,56 @@ def test_review_report_must_be_file_inside_repo(tmp_path):
     assert result.ok is False
     assert any("review.report" in e for e in result.errors)
 
-    record = _valid_record()
-    record["review"]["report"] = str(tmp_path / "外部报告.md")
-    (tmp_path / "外部报告.md").write_text("# x\n", encoding="utf-8")
-    _write(tmp_path, record)
-    result = ag.check_admission(STRATEGY_ID, directory=tmp_path)
-    assert result.ok is False
-    assert any("必须位于仓库内" in e for e in result.errors)
+    outside_dir = _outside_repo_dir()
+    outside_report = outside_dir / "外部报告.md"
+    try:
+        outside_report.write_text("# x\n", encoding="utf-8")
+        record = _valid_record()
+        record["review"]["report"] = str(outside_report)
+        _write(tmp_path, record)
+        result = ag.check_admission(STRATEGY_ID, directory=tmp_path)
+        assert result.ok is False
+        assert any("必须位于仓库内" in e for e in result.errors)
+    finally:
+        outside_report.unlink(missing_ok=True)
+        os.rmdir(outside_dir)
 
     record["review"]["report"] = "docs"
     _write(tmp_path, record)
     result = ag.check_admission(STRATEGY_ID, directory=tmp_path)
     assert result.ok is False
     assert any("不是文件" in e for e in result.errors)
+
+
+def test_outside_root_skips_when_temp_dir_is_inside_repo(monkeypatch):
+    """T4-5.1.5.3：TEMP 落在仓库内时显式 skip（不假失败、也不往仓外乱写）。"""
+    monkeypatch.setattr(
+        tempfile, "gettempdir", lambda: str(_REPO_ROOT / "fake-temp-in-repo")
+    )
+    with pytest.raises(pytest.skip.Exception):
+        _outside_root()
+
+
+def test_outside_root_returns_directory_outside_repo():
+    """默认环境下 _outside_root() 返回的目录不在仓库内，且可写可删。
+
+    F9：默认环境**不允许**被 skip——若有人把 skip 写成无条件，这里直接 fail。
+    """
+    try:
+        probe = _outside_repo_dir()
+    except pytest.skip.Exception as exc:  # pragma: no cover - 仅误配置时命中
+        pytest.fail(f"默认环境不应 skip：{exc}")
+    else:
+        os.rmdir(probe)
+    root = _outside_root()
+    assert root != _REPO_ROOT
+    assert _REPO_ROOT not in root.resolve().parents
+    made = _outside_repo_dir()
+    try:
+        assert made.is_dir()
+        assert _REPO_ROOT not in made.resolve().parents
+    finally:
+        os.rmdir(made)
 
 
 def test_review_report_anchor_is_repo_root_not_cwd(tmp_path):
