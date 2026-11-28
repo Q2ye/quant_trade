@@ -71,6 +71,12 @@ THRESHOLD_CANDIDATES.setflags(write=False)
 #: 三分类的类别数（与 label_contract.POSITIVE_CLASS=2 配套）
 NUM_CLASS = 3
 
+#: 宏平均可信所需的单类最少样本数（T4-5.1.3）
+#: **test** 中任一类正例低于该值时，OVR 宏平均被小样本类主导，日志与 summary 都标「不可靠」。
+#: 判据取 test 而不是 val：宏平均就是在 test 上算的，判据必须与被标注对象同源（评审 F1）。
+#: 20 是经验值：低于它时单类 AUC 的抽样方差足以把宏平均拉偏 0.1 以上（T4-5.1 实测 11 例即发生）。
+MIN_CLASS_COUNT_FOR_MACRO = 20
+
 
 def _assert_three_classes(model: Any) -> None:
 	"""确认模型真的产出 3 类。
@@ -146,6 +152,54 @@ def _test_auc(
 	return overall, _binary_auc(y, proba_pos)
 
 
+def _macro_reliability(
+	counts: Any, *, min_count: int = MIN_CLASS_COUNT_FOR_MACRO
+) -> Tuple[bool, Tuple[int, ...]]:
+	"""判断 OVR 宏平均在当前 **test** 类频下是否可信（T4-5.1.3）。
+
+	宏平均是三类的算术平均，某一类正例极少时它的单类 AUC 方差极大，
+	会主导（通常拉低）宏平均——此时把宏平均当「整体判别力」读是误读。
+
+	返回 `(reliable, rare_classes)`：
+
+	* `reliable=True` 当且仅当三类计数都 `>= min_count`；
+	* `rare_classes` 是低于阈值的类别（升序）；
+	* 计数缺失 / 非数值 / 键不可解析为 `int` 的类按 `0` 计（保守：宁可标不可靠，也不假装可信）；
+	* 负数保留原值，但必然判为稀类（默认阈值下与按 0 计等价；仅 `min_count <= 0` 时会不同）。
+	"""
+	normalized: Dict[int, int] = {}
+	if hasattr(counts, "items"):
+		for raw_key, raw_value in counts.items():
+			if isinstance(raw_value, bool):
+				continue
+			try:
+				key = int(raw_key)
+				value = int(raw_value)
+			except (TypeError, ValueError, OverflowError):
+				continue
+			normalized[key] = value
+	rare = [cls for cls in range(NUM_CLASS) if normalized.get(cls, 0) < min_count]
+	return (not rare), tuple(rare)
+
+
+def _clean_class_counts(raw: Any) -> Optional[Dict[int, int]]:
+	"""类频清洗（T4-5.1.3）：键 `int` 化、丢弃 `bool` 与不可整数值，**不抛错**。
+
+	`None` 或非映射 → `None`（旧调用方不传、旧工件无此键时保持兼容）。
+	"""
+	if raw is None or not hasattr(raw, "items"):
+		return None
+	out: Dict[int, int] = {}
+	for key, value in raw.items():
+		if isinstance(value, bool):
+			continue
+		try:
+			out[int(key)] = int(value)
+		except (TypeError, ValueError, OverflowError):
+			continue
+	return out
+
+
 def _clean_best_iteration(value: Any) -> Optional[int]:
 	"""工件侧二次防御：非整数 / bool / 负数 / 非有限一律记 `None`。"""
 	if value is None or isinstance(value, bool):
@@ -212,6 +266,9 @@ def build_training_artifact(
 	label_y: float,
 	impute_medians: Optional[Dict[str, float]] = None,
 	best_iteration: Optional[int] = None,
+	auc_macro_reliable: Optional[bool] = None,
+	val_class_counts: Optional[Dict[int, int]] = None,
+	test_class_counts: Optional[Dict[int, int]] = None,
 ) -> Dict[str, Any]:
 	"""组装训练产物（纯函数，便于单测锁定契约）。
 
@@ -224,6 +281,10 @@ def build_training_artifact(
 
 	T4-5.1.2：`metadata["best_iteration"]` 记录实际训练的树数（早停后的真实值），
 	缺省 `None` —— 旧调用方、旧工件、未启用早停的模型都安全。
+
+	T4-5.1.3：`metadata["auc_macro_reliable"]` 记录宏平均是否可信，判据是 **test**
+	三类的正例数（`test_class_counts`，与宏平均所算集合同源）；`val_class_counts`
+	一并留档供对照。三者缺省 `None` —— 旧调用方与旧工件安全。
 	"""
 	lt = label_type_of(int(num_class))
 	if lt != LABEL_TYPE_TERNARY:
@@ -261,6 +322,11 @@ def build_training_artifact(
 			"features_n": int(features_n),
 			"impute_filled_n": len(medians),
 			"best_iteration": _clean_best_iteration(best_iteration),
+			"auc_macro_reliable": (
+				None if auc_macro_reliable is None else bool(auc_macro_reliable)
+			),
+			"val_class_counts": _clean_class_counts(val_class_counts),
+			"test_class_counts": _clean_class_counts(test_class_counts),
 			"n_train": int(n_train),
 			"label_N": label_n,
 			"label_X": label_x,
@@ -605,8 +671,13 @@ class TrainingService:
                 logger.warning(
                     "[阈值扫描] 全部候选阈值不可达：候选 %d 个（%.2f~%.2f），val 正类概率区间 "
                     "[%.6f, %.6f]（基线 %.4f），threshold 回落 %.2f ——val 口径下不会产生信号",
-                    n_cand, float(THRESHOLD_CANDIDATES[0]), float(THRESHOLD_CANDIDATES[-1]),
-                    float(np.min(proba_va)), float(np.max(proba_va)), baseline, float(best_t),
+                    n_cand,
+                    float(THRESHOLD_CANDIDATES[0]),
+                    float(THRESHOLD_CANDIDATES[-1]),
+                    float(np.min(proba_va)),
+                    float(np.max(proba_va)),
+                    baseline,
+                    float(best_t),
                 )
 
             # 7. 测试集评估
@@ -622,9 +693,27 @@ class TrainingService:
             wr_te = float((y_te[pred_te] == POSITIVE_CLASS).mean()) if n_te > 0 else 0.0
             # 三分类 OVR 宏平均 AUC + 二值化 AUC（正类 vs 其余），见 _test_auc
             auc_te, auc_te_binary = _test_auc(y_te, proba_te_full, proba_te)
+            # T4-5.1.3：宏平均是否可信由 **test** 的类频决定——宏平均算在 test 上，
+            # 判据必须与被标注对象同源（评审 F1）；val 计数只作对照留档。
+            val_counts = dict(label_distribution(y_va)["counts"])
+            test_counts = dict(label_distribution(y_te)["counts"])
+            # 显式传模块常量：这样 monkeypatch 常量时判据与文案一起变（评审二轮 F6）。
+            auc_macro_reliable, rare_classes = _macro_reliability(
+                test_counts, min_count=MIN_CLASS_COUNT_FOR_MACRO
+            )
+            _macro_note = ""
+            if rare_classes:
+                _detail = "、".join(
+                    f"class{c} 仅 {test_counts.get(c, 0)} 例" for c in rare_classes
+                )
+                _macro_note = (
+                    f"（宏平均不可靠：test 中 {_detail} "
+                    f"< {MIN_CLASS_COUNT_FOR_MACRO}）"
+                )
             logger.info(
-                "测试集: AUC(ovr-macro)=%.4f / AUC(class2)=%.4f, signals=%d, win_rate=%.1f%%",
-                auc_te, auc_te_binary, n_te, wr_te * 100,
+                "测试集: AUC(ovr-macro)=%.4f / AUC(class2)=%.4f, "
+                "signals=%d, win_rate=%.1f%%%s",
+                auc_te, auc_te_binary, n_te, wr_te * 100, _macro_note,
             )
 
             # 8. 保存
@@ -661,6 +750,9 @@ class TrainingService:
                 label_x=label_X,
                 label_y=label_Y,
                 best_iteration=best_iteration,
+                auc_macro_reliable=auc_macro_reliable,
+                val_class_counts=val_counts,
+                test_class_counts=test_counts,
             )
             joblib.dump(artifact, model_path)
             # T4-6：登记工件（登记 ≠ 审批；审批用 scripts/ops/model_registry.py approve）
@@ -694,6 +786,10 @@ class TrainingService:
                 "label_type": artifact["label_type"],
                 "threshold": float(best_t),
                 "best_iteration": best_iteration,
+                "auc_macro_reliable": auc_macro_reliable,
+                "val_class_counts": val_counts,
+                "test_class_counts": test_counts,
+                "macro_unreliable_classes": list(rare_classes),
                 "features_n": len(feature_codes),
                 "n_samples": len(merged),
                 "test_signals": int(n_te),
