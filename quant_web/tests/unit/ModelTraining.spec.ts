@@ -80,8 +80,9 @@ function metricValue(wrapper: Wrapper, label: string): string {
 
 async function runToCompleted(status: Record<string, unknown>): Promise<Wrapper> {
   const wrapper = mountPage();
-  trainLgbModel.mockResolvedValueOnce({ data: { task_id: "t-1" } });
-  getTrainStatus.mockResolvedValue({ data: status });
+  // T4-5.1.5.2：api 层已把 axios 包装解掉（契约见 TrainStatus / TrainStartResponse），mock 必须照契约返回
+  trainLgbModel.mockResolvedValueOnce({ task_id: "t-1" });
+  getTrainStatus.mockResolvedValue({ ...status });
 
   await wrapper.find("button").trigger("click");
   await flushPromises();
@@ -165,6 +166,14 @@ describe("ModelTraining 结果页（T4-5.1.5）", () => {
     expect(metricValue(wrapper, "样本数")).toBe("825");
   });
 
+  it("旧任务无 result 时 7 个摘要字段全部渲染 -（兜底为 null 而非 0）", async () => {
+    // 二轮建议 1：只锁 features_n 不够——其余 6 个若被改回 `?? 0`，旧任务会由 `-` 变 `0`
+    const wrapper = await runToCompleted({ status: "completed" });
+    for (const label of ["AUC", "最佳阈值", "胜率", "测试信号数", "特征数", "样本数", "训练样本"]) {
+      expect(metricValue(wrapper, label)).toBe("-");
+    }
+  });
+
   it("旧任务 result 缺失时两个指标都显示 -（兜底对象含键）", async () => {
     const wrapper = await runToCompleted({
       status: "completed",
@@ -176,5 +185,7 @@ describe("ModelTraining 结果页（T4-5.1.5）", () => {
     expect(metricValue(wrapper, "树数")).toBe("-");
     expect(metricValue(wrapper, "训练样本")).toBe("-");
     expect(metricValue(wrapper, "样本数")).toBe("300");
+    // 旧任务顶层从不返回 features_n（后端 router 无此键）→ 必须仍显示 "-"，不能变 0
+    expect(metricValue(wrapper, "特征数")).toBe("-");
   });
 });

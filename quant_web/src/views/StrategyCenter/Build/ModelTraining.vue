@@ -7,6 +7,7 @@ import {
   NResult, NTag, NText, NSkeleton, NAlert, NSpace, NTooltip, NProgress,
 } from "naive-ui";
 import strategyAPI from "@/api/strategy";
+import type { TrainResult, TrainStartResponse, TrainStatus } from "@/types";
 import FeatureSetSelector from "@/components/strategy/FeatureSetSelector.vue";
 
 const router = useRouter();
@@ -16,7 +17,7 @@ const training = ref(false);
 const taskId = ref<string | null>(null);
 const trainStatus = ref<"pending" | "running" | "completed" | "failed">("pending");
 const trainProgress = ref(0);
-const result = ref<any>(null);
+const result = ref<TrainResult | null>(null);
 const errorMsg = ref("");
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -48,7 +49,7 @@ async function startTraining() {
       learning_rate: config.learningRate, n_estimators: config.nEstimators,
       reg_alpha: config.regAlpha, reg_lambda: config.regLambda,
     });
-    const data = res.data ?? res;
+    const data = ("data" in res ? (res.data ?? res) : res) as TrainStartResponse;
     taskId.value = data.task_id ?? null;
     if (!taskId.value) {
       errorMsg.value = "训练任务提交失败：未返回 task_id";
@@ -69,16 +70,19 @@ function startPolling() {
     if (!taskId.value) return;
     try {
       const s = await strategyAPI.getTrainStatus(taskId.value);
-      const d = s.data ?? s;
+      const d: TrainStatus = s; // getTrainStatus 已把 { data } 包装拆掉（T4-5.1.5.2 定型）
       trainStatus.value = d.status || "running";
       trainProgress.value = Math.round((d.progress ?? 0) * 100);
       if (d.status === "completed") {
         result.value = d.result || {
-          auc_test: d.auc_test, threshold: d.threshold, test_win_rate: d.test_win_rate,
-          test_signals: d.test_signals, features_n: d.features_n,
-          n_samples: d.n_samples, model_path: d.model_path,
+          // 旧任务：摘要字段平铺在顶层（TrainStatus 已显式声明）。
+          // 缺失一律保留 null（不放 0）——否则旧任务的特征数等会由「-」变成「0」，属行为回归。
+          auc_test: d.auc_test ?? null, threshold: d.threshold ?? null,
+          test_win_rate: d.test_win_rate ?? null, test_signals: d.test_signals ?? null,
+          features_n: null, n_samples: d.n_samples ?? null,
+          model_path: d.model_path ?? null,
           // T4-5.1.5：旧任务（result 摘要缺失）时这两个指标显示 -，不再静默空白
-          best_iteration: undefined, n_train: undefined,
+          best_iteration: null, n_train: null,
         };
         stopPolling();
         training.value = false;

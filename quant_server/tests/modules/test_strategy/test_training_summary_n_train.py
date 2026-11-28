@@ -174,3 +174,127 @@ def test_n_train_never_exceeds_n_samples(summary):
     """AC-2：`n_train <= n_samples`（train 是合并样本的子集）。"""
     assert {"n_train", "n_samples"} <= set(summary)
     assert 0 < summary["n_train"] <= summary["n_samples"]
+
+
+# T4-5.1.5.2：summary 键集契约。前端 `TrainResult` 只声明 10 个字段，
+# 其中 `n_estimators` **不在** summary 里（树数只能取 best_iteration）。
+# 这条断言把「前端不能读 n_estimators」这个前提变成可执行约束：
+# 一旦有人往 summary 加键，本用例先红，逼迫同步前端类型与文档。
+_EXPECTED_SUMMARY_KEYS = frozenset(
+    {
+        "model_path",
+        "auc_val",
+        "logloss_val",
+        "auc_test",
+        "auc_test_binary",
+        "label_distribution",
+        "label_type",
+        "threshold",
+        "best_iteration",
+        "auc_macro_reliable",
+        "val_class_counts",
+        "test_class_counts",
+        "macro_unreliable_classes",
+        "features_n",
+        "n_samples",
+        "n_train",
+        "test_signals",
+        "test_win_rate",
+        "feature_importance",
+    }
+)
+
+
+def test_summary_key_set_is_exactly_the_documented_one(summary):
+    """AC-5：summary 键集恰为已声明集合，且不含 n_estimators。"""
+    actual = set(summary)
+    assert actual == set(_EXPECTED_SUMMARY_KEYS), {
+        "missing": sorted(_EXPECTED_SUMMARY_KEYS - actual),
+        "unexpected": sorted(actual - set(_EXPECTED_SUMMARY_KEYS)),
+    }
+    assert "n_estimators" not in summary
+
+
+# T4-5.1.5.2 / 评审 F7：类型闸门只能防「未声明字段」，防不住「声明了但后端不返回」。
+# 这里把前端 `TrainResult` 的字段名解析出来，反向约束「前端声明的每个字段都必须真实存在」。
+_TRAIN_RESULT_TS = (
+    Path(__file__).resolve().parents[3].parent
+    / "quant_web"
+    / "src"
+    / "types"
+    / "api-strategy.ts"
+)
+
+
+_ANCHORS = {
+    "TrainResult": ("auc_test", "n_samples"),
+    "TrainStatus": ("task_id", "status"),
+}
+
+# 声明识别：`export interface X {` / `export interface X{` / 多余空格都算
+_DECL_RE = {
+    name: __import__("re").compile(rf"\bexport\s+interface\s+{name}\s*\{{")
+    for name in _ANCHORS
+}
+
+
+def _interface_block(name: str) -> str:
+    """取接口块；并要求该接口**恰好声明一次**。
+
+    声明合并是 AC-8 的绕过口（评审二轮 M4）：追加第二个 `export interface TrainResult { ... }`
+    即可塞进索引签名而检查仍绿，所以这里先钉死「只允许一个声明」。
+    """
+    text = _TRAIN_RESULT_TS.read_text(encoding="utf-8")
+    # 声明计数用正则：`export interface X {` / `X{` / 多空格都算同一接口的又一次声明
+    decls = _DECL_RE[name].findall(text)
+    assert len(decls) == 1, f"{name} 声明了 {len(decls)} 次（声明合并会绕过红线）"
+    start = _DECL_RE[name].search(text).end()
+    end = text.index("\n}", start)
+    block = text[start:end]
+    for anchor in _ANCHORS[name]:
+        assert anchor in block, f"{name} 块疑似被截断（缺锚点 {anchor}）"
+    return block
+
+
+def _train_result_block() -> str:
+    return _interface_block("TrainResult")
+
+
+def _train_result_fields() -> set[str]:
+    import re
+
+    block = _train_result_block()
+    # 去掉行注释后再抓「可选的/必填的 字段名:」
+    stripped = "\n".join(line.split("//", 1)[0] for line in block.splitlines())
+    pattern = r"^\s*(?:readonly\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\??\s*:"
+    return set(re.findall(pattern, stripped, flags=re.MULTILINE))
+
+
+def test_train_result_fields_are_subset_of_summary_keys():
+    """前端声明的字段必须真实存在于后端 summary（防契约漂移）。"""
+    fields = _train_result_fields()
+    assert fields, "未能解析出 TrainResult 字段，检查解析规则是否失效"
+    assert fields <= set(_EXPECTED_SUMMARY_KEYS), {
+        "declared_but_missing_in_summary": sorted(fields - set(_EXPECTED_SUMMARY_KEYS))
+    }
+
+
+# 任意索引成员：`[key: string]` / `[k: string]` / `readonly [k: number]` /
+# 模板字面量 `[key: `${string}`]` / **行内出现**（`auc_test: number | null; [key: string]: any;`）
+# 四轮评审实测：行首锚点会让「行内索引成员」漏检，故不锚行首。
+_INDEX_SIGNATURE_RE = r"\[\s*\w+\s*:\s*[^\]]+\]"
+
+
+def test_interfaces_declare_no_index_signature():
+    """红线：两个接口都不得带索引签名，否则类型闸门被抹平（评审 F1/M3、二轮建议 1）。
+
+    用正则而非字面量匹配：`[key: string]` / `[key:string]` / `[k: string]` 都算。
+    """
+    from re import search
+
+    for name in ("TrainResult", "TrainStatus"):
+        block = _interface_block(name)
+        # 去注释后再判：注释里写 `[key: string]` 是文档说明，不算违规
+        stripped = "\n".join(line.split("//", 1)[0] for line in block.splitlines())
+        hit = search(_INDEX_SIGNATURE_RE, stripped)
+        assert not hit, f"{name} 出现索引成员：{hit.group(0) if hit else ''}"

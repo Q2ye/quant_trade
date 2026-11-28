@@ -84,6 +84,10 @@ export type {
   StrategyStatusResponse,
   StrategySignalResponse,
   StrategyPerformanceResponse,
+  // T4-5.1.5.2：训练结果契约（结果页与 API 层共用）
+  TrainResult,
+  TrainStatus,
+  TrainStartResponse,
   // 冲突项别名
   Strategy as ApiStrategy,
   StrategyStatusInfo as ApiStrategyStatusInfo,

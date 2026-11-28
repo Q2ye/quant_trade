@@ -8,6 +8,9 @@ import {
   PaginatedResponse,
   PaginationParams,
   ApiStrategyStatusInfo,
+  TrainResult,
+  TrainStartResponse,
+  TrainStatus,
 } from "@/types";
 
 // ============================================================
@@ -319,17 +322,17 @@ export default {
     n_estimators?: number;
     reg_alpha?: number;
     reg_lambda?: number;
-  }): Promise<any> {
+  }): Promise<ApiResponse<TrainStartResponse> | TrainStartResponse> {
     return request
       .post("/quantTrade/strategy/train/lgb", params)
       .then(handleResponse);
   },
 
-  /** 查询模型训练任务状态与结果（轮询） */
-  async getTrainStatus(taskId: string): Promise<any> {
+  /** 查询模型训练任务状态与结果（轮询；T4-5.1.5.2 定型为 TrainStatus） */
+  async getTrainStatus(taskId: string): Promise<TrainStatus> {
     return request
       .get(`/quantTrade/strategy/train/lgb/${taskId}`)
       .then(handleResponse)
-      .then((res: any) => res.data ?? res);
+      .then((res: any) => (res.data ?? res) as TrainStatus);
   },
 };
