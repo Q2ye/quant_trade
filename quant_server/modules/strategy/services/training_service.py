@@ -63,6 +63,11 @@ from modules.strategy.services import model_registry
 
 MODEL_DIR = Path(__file__).resolve().parents[3] / "storage" / "models"
 
+# 阈值候选区间（T4-5.1.1：提为常量，日志与循环同源，避免「日志说 31、循环跑 30」的漂移）
+# 注意：末项是 0.9000000000000006（np.arange 浮点累积），共 31 项；改它就是改阈值口径。
+THRESHOLD_CANDIDATES = np.arange(0.30, 0.90, 0.02)
+THRESHOLD_CANDIDATES.setflags(write=False)
+
 #: 三分类的类别数（与 label_contract.POSITIVE_CLASS=2 配套）
 NUM_CLASS = 3
 
@@ -534,14 +539,25 @@ class TrainingService:
             proba_va = positive_probability(model.predict_proba(X_va_s))
             baseline = float((y_va == POSITIVE_CLASS).mean())
             best_t, best_score = 0.50, -np.inf
-            for t in np.arange(0.30, 0.90, 0.02):
+            reachable = 0
+            for t in THRESHOLD_CANDIDATES:
                 pred = proba_va >= t
                 n = int(pred.sum())
                 if n > 0:
+                    reachable += 1
                     wr = float((y_va[pred] == POSITIVE_CLASS).mean())
                     score = (wr - baseline) * math.log(n + 1)
                     if score > best_score:
                         best_score, best_t = score, float(t)
+            n_cand = len(THRESHOLD_CANDIDATES)
+            if reachable == 0 and n_cand > 0:
+                # T4-5.1.1：全部候选不可达时不得静默回落（实测 val 概率 0.1050~0.1407 全低于下界 0.30）
+                logger.warning(
+                    "[阈值扫描] 全部候选阈值不可达：候选 %d 个（%.2f~%.2f），val 正类概率区间 "
+                    "[%.6f, %.6f]（基线 %.4f），threshold 回落 %.2f ——val 口径下不会产生信号",
+                    n_cand, float(THRESHOLD_CANDIDATES[0]), float(THRESHOLD_CANDIDATES[-1]),
+                    float(np.min(proba_va)), float(np.max(proba_va)), baseline, float(best_t),
+                )
 
             # 7. 测试集评估
             if progress_callback:
