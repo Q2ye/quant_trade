@@ -5,28 +5,39 @@
   "status": "DONE",
   "created": "2026-11-28",
   "updated": "2026-11-28",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "ac13ef0"
+  ],
+  "scope": [
+    "quant_server/modules/strategy/services/training_service.py",
+    "quant_server/tests/modules/test_strategy/test_training_auc_note.py",
+    "quant_server/tests/modules/test_strategy/test_training_summary_n_train.py"
+  ],
   "approvals": {
     "S1": {
-      "at": "2026-11-28 23:03",
-      "note": "用户 m01561 授权完整权限、代批"
+      "by": "user",
+      "note": "用户 m01561 授权完整权限、代批",
+      "at": "2026-11-28"
     },
     "S2": {
-      "at": "2026-11-28 23:04",
-      "note": "用户 m01561 授权完整权限、代批"
+      "by": "user",
+      "note": "用户 m01561 授权完整权限、代批",
+      "at": "2026-11-28"
     },
     "S3": {
-      "at": "2026-11-28 23:04",
-      "note": "用户 m01561 授权完整权限、代批"
+      "by": "user",
+      "note": "用户 m01561 授权完整权限、代批",
+      "at": "2026-11-28"
     },
     "S4": {
-      "at": "2026-11-28 23:50",
-      "note": "用户 m01561 授权完整权限、代批"
+      "by": "user",
+      "note": "用户 m01561 授权完整权限、代批",
+      "at": "2026-11-28"
     },
     "S5": {
-      "at": "2026-11-28 23:50",
-      "note": "用户 m01561 授权完整权限、代批"
+      "by": "user",
+      "note": "用户 m01561 授权完整权限、代批",
+      "at": "2026-11-28"
     }
   }
 }
