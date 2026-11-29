@@ -5,8 +5,22 @@
   "status": "DONE",
   "created": "2026-11-29",
   "updated": "2026-11-29",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "216605d"
+  ],
+  "scope": [
+    "quant_server/shared/config/config_manager.py",
+    "quant_server/shared/database/session/connection_pool.py",
+    "quant_server/modules/data/services/market_state_classifier.py",
+    "quant_server/modules/strategy/services/training_service.py",
+    "quant_server/modules/strategy/strategies/etf/bottom_strategy.py",
+    "quant_server/scripts/data/backfill_suspend_info.py",
+    "quant_server/tests/shared/test_config_password_guard.py",
+    "quant_server/tests/shared/test_config_password_secret.py",
+    "docs/09-交付记录/REQ-20261129-t322-db-password-secret",
+    "docs/review/18-二期可执行任务清单-2026-11.md",
+    "docs/09-交付记录/INDEX.md"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-29 20:26",
