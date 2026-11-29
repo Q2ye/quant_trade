@@ -348,8 +348,11 @@ def test_save_waits_for_reader_and_lands_content(reg_dir):
     assert json.loads(path.read_text(encoding="utf-8"))["approved"] == "sha256:deadbeef"
 
 
-def test_replace_retries_then_succeeds(reg_dir, monkeypatch):
-    """两次共享冲突后第三次成功：重试次数与落盘内容都要对。"""
+def test_replace_retries_then_succeeds(reg_dir, monkeypatch, caplog):
+    """两次共享冲突后第三次成功：重试次数、落盘内容都要对，且**不留任何日志**。
+
+    T4-6.4.5 的 01 红线：重试成功仍必须零日志（1s 内的正常抖动量不该进决策日志）。
+    """
     reg.save(reg._empty())
     path = reg.registry_path()
     real_replace = os.replace
@@ -364,7 +367,9 @@ def test_replace_retries_then_succeeds(reg_dir, monkeypatch):
     monkeypatch.setattr(reg.os, "replace", flaky)
     payload = reg._empty()
     payload["approved"] = "sha256:cafebabe"
-    reg.save(payload)
+    with caplog.at_level(logging.DEBUG, logger=reg.__name__):
+        reg.save(payload)
+    assert [r.getMessage() for r in caplog.records if r.name == reg.__name__] == []
     assert calls["n"] == 3
     assert json.loads(path.read_text(encoding="utf-8"))["approved"] == "sha256:cafebabe"
 
@@ -393,6 +398,9 @@ def test_persistent_replace_permission_error_raises_original(reg_dir, monkeypatc
     payload = reg._empty()
     payload["approved"] = "sha256:newpayload"
     started = time.time()
+    # T4-6.4.5：预算耗尽由 WARNING 升为 ERROR（运维告警规则只抓 ERROR）
+    # 评审 M2：阈值必须放到 WARNING 以下。若提到 ERROR，「同文案 WARNING」会在进入
+    # caplog.records 之前被 logger 过滤掉，下面的唯一性断言就成了空断言。
     with caplog.at_level(logging.WARNING, logger=reg.__name__):
         with pytest.raises(PermissionError) as ei:
             reg.save(payload)
@@ -404,12 +412,18 @@ def test_persistent_replace_permission_error_raises_original(reg_dir, monkeypatc
     assert path.read_text(encoding="utf-8") == before  # 旧内容完好
     assert tmp.exists()  # M2：临时文件保留，可手工改名恢复
     assert json.loads(tmp.read_text(encoding="utf-8"))["approved"] == "sha256:newpayload"
-    warnings = [
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1, [r.getMessage() for r in errors]
+    # 评审二轮 S1：只锁「1 条 ERROR」会被「换到别的 logger 打」绕过，名字必须也是模块 logger
+    assert errors[0].name == reg.__name__
+    assert "注册表替换被占用" in errors[0].getMessage()
+    message = errors[0].getMessage()
+    for piece in ("重试", "耗时", "预算", str(tmp), str(path), "--wait-replace"):
+        assert piece in message, f"恢复文案缺「{piece}」：{message}"
+    assert not [
         r for r in caplog.records
         if r.levelno == logging.WARNING and "注册表替换被占用" in r.getMessage()
     ]
-    assert len(warnings) == 1
-    assert str(tmp) in warnings[0].getMessage()
 
 
 def test_uncontended_save_replaces_once(reg_dir, monkeypatch):
@@ -464,3 +478,157 @@ def test_replace_does_not_retry_other_os_errors(reg_dir, monkeypatch):
         reg.save(reg._empty())
     assert calls["n"] == 1
     assert time.time() - started < 0.5
+
+
+# ---------------------------------------------------------------- T4-6.4.5：预算入参化
+def test_retry_seconds_zero_attempts_once(reg_dir, monkeypatch):
+    """AC-1：预算 0 = 不重试，仍抛同一原始异常对象。"""
+    path = reg.registry_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text("{}", encoding="utf-8")
+    calls = {"n": 0}
+    sentinel = PermissionError(13, "拒绝访问。", str(path))
+
+    def always_locked(src, dst):
+        calls["n"] += 1
+        raise sentinel
+
+    monkeypatch.setattr(reg.os, "replace", always_locked)
+    with pytest.raises(PermissionError) as ei:
+        reg._replace_with_retry(tmp, path, retry_seconds=0.0)
+    assert ei.value is sentinel
+    assert calls["n"] == 1
+
+
+def test_explicit_retry_seconds_beats_module_constant(reg_dir, monkeypatch):
+    """AC-3：入参优先于常量——常量 5s 也不该让显式 0s 的调用变慢。"""
+    path = reg.registry_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text("{}", encoding="utf-8")
+    calls = {"n": 0}
+
+    def always_locked(src, dst):
+        calls["n"] += 1
+        raise PermissionError(13, "拒绝访问。", str(dst))
+
+    monkeypatch.setattr(reg.os, "replace", always_locked)
+    monkeypatch.setattr(reg, "REPLACE_RETRY_SECONDS", 5.0)
+    started = time.time()
+    with pytest.raises(PermissionError):
+        reg.save(reg._empty(), retry_seconds=0.0)
+    assert calls["n"] == 1
+    assert time.time() - started < 0.5
+
+
+def test_save_uses_caller_budget(reg_dir, monkeypatch, caplog):
+    """AC-2：0.3s 预算既不被常量 1.0 覆盖，也不被忽略成 0。"""
+    reg.save(reg._empty())
+    calls = {"n": 0}
+
+    def always_locked(src, dst):
+        calls["n"] += 1
+        raise PermissionError(13, "拒绝访问。", str(dst))
+
+    monkeypatch.setattr(reg.os, "replace", always_locked)
+    started = time.time()
+    with caplog.at_level(logging.ERROR, logger=reg.__name__):
+        with pytest.raises(PermissionError):
+            reg.save(reg._empty(), retry_seconds=0.3)
+    elapsed = time.time() - started
+    assert calls["n"] > 1
+    assert 0.25 <= elapsed < 1.0
+    message = [
+        r.getMessage() for r in caplog.records if "注册表替换被占用" in r.getMessage()
+    ][0]
+    assert "0.30s" in message  # 预算回显的是调用方给的 0.3，不是常量 1.0
+
+
+@pytest.mark.parametrize("bad", [-1, float("nan"), float("inf"), "abc", None.__class__])
+def test_invalid_retry_seconds_rejected(reg_dir, bad):
+    """AC-5：非法预算必须在落盘前失败，且不留 .tmp（参数错不许污染盘面）。"""
+    reg.save(reg._empty())
+    path = reg.registry_path()
+    tmp = path.with_suffix(".json.tmp")
+    before = path.read_text(encoding="utf-8")
+    with pytest.raises(ValueError):
+        reg.save(reg._empty(), retry_seconds=bad)
+    assert path.read_text(encoding="utf-8") == before
+    assert not tmp.exists()
+
+
+@pytest.mark.parametrize("op", ["record", "approve", "rollback"])
+def test_retry_seconds_plumbed_through_write_ops(reg_dir, monkeypatch, op):
+    """AC-6：三个写入口都把预算透传到 save（只调用一次即证明用的是入参 0.0）。"""
+    art = _artifact(reg_dir)
+    aid = reg.record(art)["id"]
+    reg.approve(aid)
+    if op == "rollback":
+        # 回滚需要「当前 approved 由某次审批产生」且该次 from 指向一个已登记 id
+        other = _artifact(reg_dir, "etf_bottom_v4_20261128.joblib", b"BBB")
+        reg.approve(reg.record(other)["id"])
+    calls = {"n": 0}
+
+    def always_locked(src, dst):
+        calls["n"] += 1
+        raise PermissionError(13, "拒绝访问。", str(dst))
+
+    monkeypatch.setattr(reg.os, "replace", always_locked)
+    with pytest.raises(PermissionError):
+        if op == "record":
+            reg.record(art, retry_seconds=0.0)
+        elif op == "approve":
+            reg.approve(aid, retry_seconds=0.0)
+        else:
+            reg.rollback(retry_seconds=0.0)
+    assert calls["n"] == 1
+
+
+def test_missing_tmp_does_not_claim_recovery(reg_dir, monkeypatch, caplog):
+    """预算耗尽时若 tmp 已不在盘上，文案不许谎报「保留在 …、可改名恢复」。"""
+    path = reg.registry_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text("{}", encoding="utf-8")
+
+    def locked_and_vanished(src, dst):
+        Path(src).unlink()
+        raise PermissionError(13, "拒绝访问。", str(dst))
+
+    monkeypatch.setattr(reg.os, "replace", locked_and_vanished)
+    with caplog.at_level(logging.ERROR, logger=reg.__name__):
+        with pytest.raises(PermissionError):
+            reg._replace_with_retry(tmp, path, retry_seconds=0.0)
+    message = [
+        r.getMessage() for r in caplog.records if "注册表替换被占用" in r.getMessage()
+    ][0]
+    assert "临时文件已不在盘上" in message
+    assert "临时文件保留在" not in message
+
+
+def test_failure_message_paths_are_absolute(tmp_path, monkeypatch, caplog):
+    """01 红线：ERROR 文案里的 tmp 与目标路径必须是绝对路径（运维要能直接复制）。
+
+    评审 S2：实现里原本直接用 `tmp` / `path`，调用方传相对 `base` 时文案就是相对路径；
+    现在统一 `.resolve()`，本用例用「相对 base + chdir」把这条锁住。
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(reg, "REPLACE_RETRY_SECONDS", 0.0)
+    rel = Path("rel")
+
+    def boom(src, dst):
+        raise PermissionError(13, "拒绝访问。", str(dst))
+
+    monkeypatch.setattr(reg.os, "replace", boom)
+    with caplog.at_level(logging.WARNING, logger=reg.__name__):
+        with pytest.raises(PermissionError):
+            reg.save(reg._empty(), rel)
+
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    message = errors[0].getMessage()
+    expected_path = (rel / reg.REGISTRY_NAME).resolve()
+    expected_tmp = expected_path.with_suffix(".json.tmp")
+    assert str(expected_path) in message
+    assert str(expected_tmp) in message

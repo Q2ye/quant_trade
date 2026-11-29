@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import time
 from contextlib import contextmanager
@@ -452,33 +453,92 @@ def quarantine(
     return target
 
 
-def _replace_with_retry(tmp: Path, path: Path) -> None:
+def _checked_retry_seconds(value: Any) -> float:
+    """把调用方给的替换预算归一成 `>= 0` 的有限秒数（T4-6.4.5 的唯一口径）。
+
+    为什么严格报错而不回落默认：`retry_seconds` 只有一个用途——**放宽**默认的 1s 预算。
+    若把 `-1`/`nan` 静默当成默认值，调用方会以为「已经放宽了」，实际仍是 1s，
+    于是把「参数传错」伪装成「放宽无效」，比直接失败更难查。
+    """
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"替换预算必须是数字（秒），收到 {value!r}") from exc
+    # `math.isfinite` 不用 `seconds >= 0` 单独判：`nan >= 0` 是 False 会被误判成负数报错，
+    # 而 `inf` 会让 deadline 变成无穷远（等于永久重试 + 永久持锁），必须显式拒绝。
+    if not math.isfinite(seconds):
+        raise ValueError(f"替换预算必须是有限数字（秒），收到 {value!r}")
+    if seconds < 0:
+        raise ValueError(f"替换预算不能为负：{seconds}")
+    return seconds
+
+
+def _replace_with_retry(
+    tmp: Path, path: Path, *, retry_seconds: Optional[float] = None
+) -> None:
     """`os.replace(tmp, path)`，对读者持句柄导致的 PermissionError 在预算内重试。
 
     为什么需要（T4-6.4.3）：Windows 上替换目标被任何进程以「不带 delete 共享」
     的方式打开时，`MoveFileEx(REPLACE_EXISTING)` 报 WinError 5（→PermissionError）。
     读者读注册表只要几毫秒（JSON 只有 KB 级），因此重试即可越过窗口；
-    预算耗尽则抛**原始**异常并打一条 WARNING（临时文件保留，便于人工改名恢复）。
+    预算耗尽则抛**原始**异常并打一条 ERROR（临时文件保留，便于人工改名恢复）。
     只重试 PermissionError：`FileNotFoundError` 之类是真错，不该被拖成 1s 才报。
+
+    T4-6.4.5：预算可由调用方显式指定（`retry_seconds=None` = 模块常量 1.0s）。
+    **库代码不许自己加长退避**——预算与「写者持锁时长」是同一个数，默认放大就会让
+    并发写者先撞 `DEFAULT_LOCK_TIMEOUT`（详见 REQ 02 的 D1）。长预算只允许由交互式
+    CLI 以显式参数请求，并由 CLI 同步放宽自己的等锁上限。
     """
-    deadline = time.time() + REPLACE_RETRY_SECONDS
+    budget = (
+        REPLACE_RETRY_SECONDS
+        if retry_seconds is None
+        else _checked_retry_seconds(retry_seconds)
+    )
+    started = time.time()
+    deadline = started + budget
+    attempts = 0
     while True:
+        attempts += 1
         try:
             os.replace(tmp, path)
             return
         except PermissionError as exc:
             if time.time() >= deadline:
-                logger.warning(
-                    "注册表替换被占用，已放弃（临时文件保留在 %s，可手工改名恢复；目标 %s）: %s",
-                    tmp,
-                    path,
+                elapsed = time.time() - started
+                # 文案里的路径必须绝对（01 红线）：调用方可能传相对 base，
+                # resolve() 不要求文件存在，纯做路径规范化。
+                abs_tmp = tmp.resolve()
+                abs_path = path.resolve()
+                if tmp.exists():
+                    where = f"临时文件保留在 {abs_tmp}"
+                else:
+                    where = f"临时文件已不在盘上（{abs_tmp}），只能重跑本次写入命令"
+                logger.error(
+                    "注册表替换被占用，已放弃：重试 %d 次 / 耗时 %.2fs（预算 %.2fs）；"
+                    "%s，目标 %s 未改动。恢复：① 占用解除后把临时文件改名覆盖目标"
+                    "（或重跑本次写入命令）；② 交互式可放宽预算："
+                    "python quant_server/scripts/ops/model_registry.py "
+                    "--record <工件> --wait-replace 15。原因：%s",
+                    attempts,
+                    elapsed,
+                    budget,
+                    where,
+                    abs_path,
                     exc,
                 )
                 raise
             time.sleep(REPLACE_POLL_SECONDS)
 
 
-def save(data: Dict[str, Any], base: Optional[Path] = None) -> Path:
+def save(
+    data: Dict[str, Any],
+    base: Optional[Path] = None,
+    *,
+    retry_seconds: Optional[float] = None,
+) -> Path:
+    """原子写注册表；`retry_seconds` 透传给 `_replace_with_retry`（None = 模块常量）。"""
+    # 先校验再落盘：非法预算必须在写 tmp 之前失败，否则盘面会多出一个没人认领的 .json.tmp
+    budget = None if retry_seconds is None else _checked_retry_seconds(retry_seconds)
     path = registry_path(base)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
@@ -486,7 +546,7 @@ def save(data: Dict[str, Any], base: Optional[Path] = None) -> Path:
         json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
-    _replace_with_retry(tmp, path)
+    _replace_with_retry(tmp, path, retry_seconds=budget)
     return path
 
 
@@ -495,6 +555,7 @@ def record(
     meta: Optional[Dict[str, Any]] = None,
     base: Optional[Path] = None,
     timeout: Optional[float] = None,
+    retry_seconds: Optional[float] = None,
 ) -> Dict[str, Any]:
     """登记一个工件（训练侧调用）。登记 ≠ 审批。
 
@@ -520,7 +581,7 @@ def record(
         for key, value in (meta or {}).items():
             entry[key] = value
         entries[aid] = entry
-        save(data, base)
+        save(data, base, retry_seconds=retry_seconds)
     return entry
 
 
@@ -589,6 +650,7 @@ def approve(
     base: Optional[Path] = None,
     timeout: Optional[float] = None,
     strategy_id: Optional[str] = None,
+    retry_seconds: Optional[float] = None,
 ) -> Dict[str, Any]:
     """把某个已登记工件设为线上审批版本（记入 history 以便回滚）。
 
@@ -610,7 +672,7 @@ def approve(
                      "at": datetime.now().isoformat(timespec="seconds")}
                 )
             scoped[strategy_id] = aid
-            save(data, base)
+            save(data, base, retry_seconds=retry_seconds)
             return {"approved": aid, "previous": old, "strategy": strategy_id}
         old = data.get("approved")
         if old != aid:
@@ -620,7 +682,7 @@ def approve(
                  "at": datetime.now().isoformat(timespec="seconds")}
             )
         data["approved"] = aid
-        save(data, base)
+        save(data, base, retry_seconds=retry_seconds)
     return {"approved": aid, "previous": old}
 
 
@@ -630,6 +692,7 @@ def rollback(
     target: Optional[str] = None,
     timeout: Optional[float] = None,
     strategy_id: Optional[str] = None,
+    retry_seconds: Optional[float] = None,
 ) -> Dict[str, Any]:
     """回滚：回到"当前 approved 是由哪一次审批产生的"之前的状态。
 
@@ -677,7 +740,7 @@ def rollback(
                      "strategy": strategy_id,
                      "at": datetime.now().isoformat(timespec="seconds")}
                 )
-                save(data, base)
+                save(data, base, retry_seconds=retry_seconds)
                 return {"approved": None, "previous": old, "strategy": strategy_id,
                         "cleared": True}
         if target not in data["entries"]:
@@ -695,7 +758,7 @@ def rollback(
         else:
             data["approved"] = target
         data.setdefault("history", []).append(record_entry)
-        save(data, base)
+        save(data, base, retry_seconds=retry_seconds)
     result: Dict[str, Any] = {"approved": target, "previous": old}
     if strategy_id:
         result["strategy"] = strategy_id

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
@@ -72,6 +73,17 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--actor", default="operator", help="操作人（写入 history）")
     ap.add_argument(
+        "--wait-replace",
+        metavar="SECONDS",
+        type=_seconds_arg,
+        default=None,
+        help=(
+            "放宽「替换注册表」的重试预算（秒，0~60；默认用库内 1s）。"
+            "仅 --record/--approve/--rollback 生效，本 CLI 的等锁上限会同步放宽。"
+            "长预算会按住写锁同样久：服务端正在写时不要用。"
+        ),
+    )
+    ap.add_argument(
         "--strategy",
         metavar="NAME",
         help="只作用于该策略实例的指针（配合 --approve/--rollback；--list 时按该策略标注 *）",
@@ -93,6 +105,38 @@ def _lock_timeout_hint(exc: Exception) -> str:
     )
 
 
+def _seconds_arg(text: str) -> float:
+    """`--wait-replace` 的入参校验（CLI 是唯一允许放宽预算的入口，必须显式给对）。
+
+    区间上限 60s：再长就等于「让写者按住锁一分钟」，与它想解决的「读者长驻」不成比例
+    （真实场景是杀软/备份的秒级扫描）。`nan`/`inf` 会被 `math.isfinite` 拦下——
+    `inf` 会让重试预算无穷（`_checked_retry_seconds` 也会拒，但这里先给出用法错误更友好）。
+    """
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"不是数字（秒）：{text!r}") from exc
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(f"必须是有限数字（秒）：{text!r}")
+    if not 0.0 <= value <= 60.0:
+        raise argparse.ArgumentTypeError(
+            f"--wait-replace 取值区间 0~60 秒，收到 {text!r}"
+        )
+    return value
+
+
+def _replace_hint(exc: Exception) -> str:
+    """预算内没换成 → 说清「为什么」和「下一步敲什么」（T4-6.4.5）。"""
+    return (
+        f"注册表替换在预算内未成功（读者仍持有文件句柄）：{exc}\n"
+        f"下一步：① 先确认没有别的进程在读/写 {reg.registry_path()}；"
+        f"② 交互式重试并放宽替换预算 ——\n"
+        f"  python quant_server/scripts/ops/model_registry.py --record <工件> --wait-replace 15\n"
+        f"（服务端正同时写注册表时不要放宽：长预算会按住写锁同样久，"
+        f"其他写者会撞 {reg.DEFAULT_LOCK_TIMEOUT:.0f}s 的等锁超时）"
+    )
+
+
 def _corrupt_hint(exc: Exception) -> str:
     """把 `RegistryCorrupt` 翻成「发生了什么 / 为什么不能写 / 下一步敲什么」（T4-6.4.4）。"""
     return (
@@ -105,20 +149,39 @@ def _corrupt_hint(exc: Exception) -> str:
     )
 
 
+def _write_kwargs(args: argparse.Namespace) -> dict:
+    """写操作的额外关键字参数（T4-6.4.5）。
+
+    不传 `--wait-replace` 时返回**空 dict**：调用形状与改动前逐字一致（`record(path)`），
+    这样任何按位置/固定签名替换 `reg.record` 的老代码与用例都不受影响。
+
+    传了则同时放宽「替换预算」与「本次 CLI 的等锁上限」——只放宽预算时，写者会先撞
+    10s 的等锁超时，报出「另一进程正在写注册表」，而真正的原因是自己在重试替换。
+    """
+    retry = getattr(args, "wait_replace", None)
+    if retry is None:
+        return {}
+    return {
+        "timeout": max(reg.DEFAULT_LOCK_TIMEOUT, retry + 1.0),
+        "retry_seconds": retry,
+    }
+
+
 def _command(args: argparse.Namespace) -> int:
     path = reg.registry_path()
+    extra = _write_kwargs(args)
     if args.quarantine:
         target = reg.quarantine()
         print(f"已隔离到：{target}")
         print("原路径已空出；可重新 --record 登记，或把备份文件人工改回后排查损坏原因。")
         return 0
     if args.record:
-        entry = reg.record(Path(args.record))
+        entry = reg.record(Path(args.record), **extra)
         print(f"已登记 {entry['id']} → {entry['file']}（未审批，加载前需 --approve）")
         return 0
     if args.approve:
         result = reg.approve(
-            args.approve, actor=args.actor, strategy_id=args.strategy
+            args.approve, actor=args.actor, strategy_id=args.strategy, **extra
         )
         scope = f"策略 {args.strategy} " if args.strategy else ""
         prev = result["previous"] or "（无）"
@@ -126,7 +189,7 @@ def _command(args: argparse.Namespace) -> int:
         return 0
     if args.rollback:
         result = reg.rollback(
-            actor=args.actor, target=args.target, strategy_id=args.strategy
+            actor=args.actor, target=args.target, strategy_id=args.strategy, **extra
         )
         scope = f"策略 {args.strategy} " if args.strategy else ""
         prev = result["previous"] or "（无）"
@@ -157,8 +220,25 @@ def _command(args: argparse.Namespace) -> int:
     return 0
 
 
+_WRITE_ATTRS = ("record", "approve", "rollback")
+
+
+def _is_write_op(args: argparse.Namespace) -> bool:
+    """本次调用是否会写注册表（只有写操作才有「替换预算」这回事）。"""
+    return any(getattr(args, name, None) for name in _WRITE_ATTRS)
+
+
 def main() -> int:
     args = _build_parser().parse_args()
+    # `--wait-replace` 只对写操作有意义；`--quarantine` 是纯改名，静默忽略会让人以为
+    # 「隔离也放宽了预算」，直接在用法层拒绝（T4-6.4.5 评审 S4）。
+    if args.quarantine and getattr(args, "wait_replace", None) is not None:
+        print(
+            "--wait-replace 只能配合 --record/--approve/--rollback 使用"
+            "（--quarantine 只改名、不涉及替换重试）",
+            file=sys.stderr,
+        )
+        return 2
     try:
         return _command(args)
     except reg.RegistryLockTimeout as exc:
@@ -169,6 +249,16 @@ def main() -> int:
     except reg.RegistryCorrupt as exc:
         # T4-6.4.4：坏档时写入被拒（不再静默清表），退出码 2 + 可执行提示。
         print(_corrupt_hint(exc), file=sys.stderr)
+        return 2
+    except PermissionError as exc:
+        # T4-6.4.5：替换预算耗尽 → 落成可执行的下一步，而不是裸 traceback（退出码 1
+        # 会与「参数写错」混淆，也没告诉运维 --wait-replace 这条路）。
+        # 只有写操作才可能是「替换失败」；`--show`/`--list`/`--quarantine` 的权限错误
+        # 若也按替换失败提示，会把人引到错误的修法上（评审 S3）。
+        if _is_write_op(args):
+            print(_replace_hint(exc), file=sys.stderr)
+        else:
+            print(f"权限不足，无法完成本次操作：{exc}", file=sys.stderr)
         return 2
 
 

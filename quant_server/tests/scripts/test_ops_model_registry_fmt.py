@@ -5,6 +5,7 @@
 故用 importlib 按文件路径加载；只测纯函数，不碰真实注册表文件。
 """
 
+import argparse
 import importlib.util
 import json
 import sys
@@ -182,3 +183,156 @@ def test_cli_list_on_corrupt_still_exits_0(corrupt_registry, monkeypatch, capsys
     out = capsys.readouterr().out
     assert code == 0
     assert "工件数：0" in out
+
+
+# ------------------------------- --wait-replace：区间校验 / 同步放宽 / 失败出口（T4-6.4.5）
+@pytest.mark.parametrize("bad", ["-1", "abc", "61", "nan", "inf"])
+def test_wait_replace_rejects_out_of_range(bad, monkeypatch, capsys):
+    """AC-7：区间外由 argparse 直接拒绝（exit 2），不进业务流程。"""
+    monkeypatch.setattr(
+        sys, "argv", ["model_registry.py", "--record", "x.joblib", "--wait-replace", bad]
+    )
+    with pytest.raises(SystemExit) as ei:
+        M.main()
+    assert ei.value.code == 2
+    assert "--wait-replace" in capsys.readouterr().err
+
+
+def test_wait_replace_widens_only_when_given(tmp_path, monkeypatch):
+    """AC-8：传 15 → retry_seconds=15 且等锁上限同步放宽到 16（> DEFAULT_LOCK_TIMEOUT）。"""
+    path = tmp_path / "model_registry.json"
+    monkeypatch.setattr(M.reg, "registry_path", lambda base=None: path)
+    captured = {}
+
+    def fake_record(artifact, meta=None, base=None, timeout=None, retry_seconds=None):
+        captured.update(timeout=timeout, retry_seconds=retry_seconds)
+        return {"id": "sha256:x", "file": Path(artifact).name}
+
+    monkeypatch.setattr(M.reg, "record", fake_record)
+    monkeypatch.setattr(
+        sys, "argv", ["model_registry.py", "--record", "a.joblib", "--wait-replace", "15"]
+    )
+
+    assert M.main() == 0
+    assert captured["retry_seconds"] == 15.0
+    assert captured["timeout"] == max(M.reg.DEFAULT_LOCK_TIMEOUT, 16.0)
+    assert captured["timeout"] > M.reg.DEFAULT_LOCK_TIMEOUT
+
+
+def test_no_wait_replace_keeps_old_behaviour(tmp_path, monkeypatch):
+    """AC-11：不传 --wait-replace → 调用形状与改动前**逐字一致**（只有位置参）。
+
+    fake 刻意只接 1 个位置参：若 `_write_kwargs` 在缺省时返回
+    `{"timeout": None, "retry_seconds": None}`（语义相同、形状不同），这里会直接
+    `TypeError` —— 这正是评审 V1 抓到的「看起来没变、其实变了」。
+    """
+    path = tmp_path / "model_registry.json"
+    monkeypatch.setattr(M.reg, "registry_path", lambda base=None: path)
+    seen = {}
+
+    def fake_record(artifact):
+        seen["artifact"] = Path(artifact).name
+        return {"id": "sha256:x", "file": Path(artifact).name}
+
+    monkeypatch.setattr(M.reg, "record", fake_record)
+    monkeypatch.setattr(sys, "argv", ["model_registry.py", "--record", "a.joblib"])
+
+    assert M.main() == 0
+    assert seen == {"artifact": "a.joblib"}
+    # 直接锁住「空 dict」这个实现细节，避免上面那条只靠 TypeError 间接断言
+    assert M._write_kwargs(argparse.Namespace(wait_replace=None)) == {}
+
+
+def test_replace_permission_error_exits_2_without_traceback(
+    tmp_path, monkeypatch, capsys
+):
+    """AC-9：替换预算耗尽 → exit 2 + 可执行提示（含 --wait-replace），不是裸 traceback。"""
+    path = tmp_path / "model_registry.json"
+    path.write_text('{"version": 1, "entries": {}, "approved": null, "history": []}', encoding="utf-8")
+    monkeypatch.setattr(M.reg, "registry_path", lambda base=None: path)
+    artifact = tmp_path / "a.joblib"
+    artifact.write_bytes(b"AAA")
+
+    def boom(*args, **kwargs):
+        raise PermissionError(13, "拒绝访问。", str(path))
+
+    monkeypatch.setattr(M.reg.os, "replace", boom)
+    monkeypatch.setattr(
+        sys, "argv", ["model_registry.py", "--record", str(artifact), "--wait-replace", "0"]
+    )
+
+    code = M.main()
+
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "预算内未成功" in err
+    assert "--wait-replace" in err
+    assert "Traceback" not in err
+
+
+@pytest.mark.parametrize("op", ["approve", "rollback"])
+def test_wait_replace_widens_for_approve_and_rollback(tmp_path, monkeypatch, op):
+    """AC-6 + AC-8：`--approve` / `--rollback` 也必须把预算与等锁一起放宽（评审 M3）。
+
+    之前只有 `--record` 有 CLI 用例，`approve` 分支丢掉 `**extra` 也能全绿。
+    """
+    path = tmp_path / "model_registry.json"
+    monkeypatch.setattr(M.reg, "registry_path", lambda base=None: path)
+    captured = {}
+
+    def fake(aid=None, actor="operator", base=None, timeout=None, retry_seconds=None,
+             target=None, strategy_id=None):
+        captured.update(
+            aid=aid, actor=actor, timeout=timeout, retry_seconds=retry_seconds,
+            target=target,
+        )
+        return {"approved": "sha256:x", "previous": None, "entries": {}}
+
+    monkeypatch.setattr(M.reg, op, fake)
+    argv = ["model_registry.py", f"--{op}", "sha256:x", "--wait-replace", "15"]
+    if op == "rollback":
+        argv = ["model_registry.py", "--rollback", "--wait-replace", "15"]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    assert M.main() == 0
+    assert captured["retry_seconds"] == 15.0
+    assert captured["timeout"] == max(M.reg.DEFAULT_LOCK_TIMEOUT, 16.0)
+
+
+def test_quarantine_rejects_wait_replace(tmp_path, monkeypatch, capsys):
+    """评审 S4：`--quarantine` 是纯改名，与 `--wait-replace` 同用属于用法错误 → exit 2。"""
+    path = tmp_path / "model_registry.json"
+    monkeypatch.setattr(M.reg, "registry_path", lambda base=None: path)
+    called = {"n": 0}
+
+    def fake_quarantine(base=None, now=None):
+        called["n"] += 1
+        return path.with_name(path.name + ".corrupt-x")
+
+    monkeypatch.setattr(M.reg, "quarantine", fake_quarantine)
+    monkeypatch.setattr(
+        sys, "argv", ["model_registry.py", "--quarantine", "--wait-replace", "5"]
+    )
+
+    assert M.main() == 2
+    err = capsys.readouterr().err
+    assert "只能配合" in err and "--quarantine" in err
+    assert called["n"] == 0  # 不进业务流程
+
+
+def test_read_permission_error_is_not_reported_as_replace(tmp_path, monkeypatch, capsys):
+    """评审 S3：读路径（`--show`）的权限错误不能被说成「替换预算内未成功」。"""
+    path = tmp_path / "model_registry.json"
+    path.write_text('{"version": 1, "entries": {}, "approved": null, "history": []}', encoding="utf-8")
+    monkeypatch.setattr(M.reg, "registry_path", lambda base=None: path)
+    monkeypatch.setattr(sys, "argv", ["model_registry.py", "--show"])
+
+    def boom_read(self, *args, **kwargs):
+        raise PermissionError(13, "拒绝访问。", str(path))
+
+    monkeypatch.setattr(Path, "read_text", boom_read)
+
+    assert M.main() == 2
+    err = capsys.readouterr().err
+    assert "权限不足" in err
+    assert "预算内未成功" not in err
