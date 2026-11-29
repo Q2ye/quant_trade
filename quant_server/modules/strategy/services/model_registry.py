@@ -12,6 +12,12 @@
 - 加载优先级：显式 `model_path` > 注册表 `approved` > 版本盘点（legacy，告警）。
   注册表存在但没有 approved 时**不静默回退**到最新工件，而是 fail-closed 报错，
   否则"审批"形同虚设。
+- 写者互斥（T4-6.3）：`record()` / `approve()` / `rollback()` 都是「读全表 → 改 →
+  整表覆盖写」，两个写者并发会**互相覆盖**（后写者用自己读到的旧快照，抹掉先写者
+  的条目或审批指针——审批记录丢失后 `rollback` 再也推不回去）。因此这三个入口
+  都在 `registry_lock()` 内完成读改写；锁是 `model_registry.json.lock` 独占创建，
+  `os.replace` 保证落盘原子性。读者（`load`/`get`/`resolve`）不加锁：`replace`
+  是原子的，读者看到的要么是旧全量、要么是新全量。
 """
 
 from __future__ import annotations
@@ -20,6 +26,8 @@ import hashlib
 import json
 import logging
 import os
+import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -29,6 +37,14 @@ logger = logging.getLogger(__name__)
 REGISTRY_NAME = "model_registry.json"
 REGISTRY_VERSION = 1
 LEGACY_GLOB = "etf_bottom_v*.joblib"
+LOCK_SUFFIX = ".lock"
+DEFAULT_LOCK_TIMEOUT = 10.0
+STALE_LOCK_SECONDS = 300.0
+LOCK_POLL_SECONDS = 0.01
+
+
+class RegistryLockTimeout(RuntimeError):
+    """拿不到注册表写锁（另一写者超时未释放，且锁未到陈旧阈值）。"""
 
 
 def model_dir() -> Path:
@@ -38,6 +54,187 @@ def model_dir() -> Path:
 
 def registry_path(base: Optional[Path] = None) -> Path:
     return Path(base or model_dir()) / REGISTRY_NAME
+
+
+def lock_path(base: Optional[Path] = None) -> Path:
+    """写锁文件路径（与注册表同目录，便于同机运维一眼看到"谁在写"）。"""
+    path = registry_path(base)
+    return path.with_name(path.name + LOCK_SUFFIX)
+
+
+def _reclaimer_path(path: Path) -> Path:
+    """回收者声明文件（`<lock>.break`）：同一把陈旧锁同时只允许一个进程回收。"""
+    return path.with_name(path.name + ".break")
+
+
+def _release_claim(claim: Path) -> None:
+    try:
+        claim.unlink()
+    except OSError:
+        pass
+
+
+def _acquire_reclaimer(path: Path, stale_after: float) -> Optional[Path]:
+    """抢"回收者"身份（`O_EXCL`）。抢不到返回 None：别人正在回收，让给他。
+
+    声明文件本身也可能因进程崩溃残留，超过 `stale_after` 就清掉重来。
+    """
+    claim = _reclaimer_path(path)
+    try:
+        fd = os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        try:
+            age = time.time() - claim.stat().st_mtime
+        except OSError:
+            return None
+        if age > stale_after:
+            _release_claim(claim)
+        return None
+    except OSError:
+        return None
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    return claim
+
+
+def _break_if_stale(path: Path, stale_after: float) -> bool:
+    """锁存在且超过 `stale_after` 秒 → 视为持有者已死（崩溃/断电），回收并返回 True。
+
+    回收是**危险的**（可能删掉别人刚重建的新鲜锁），因此有三道保护：
+
+    1. 先抢 `<lock>.break` 回收者声明（`O_EXCL`）——同一把锁同时只允许一个回收者，
+       避免两个进程各自判定陈旧、互相删对方刚建好的锁（T4-6.3 评审 B1）。
+    2. 抢到声明后**重新 stat + 读内容**，与判定时不一致立刻放弃：说明这把锁已经
+       被真正的持有者重建过，我们手上的是过期快照。
+    3. `unlink` 捕 `PermissionError`——Windows 上另一进程正 open 同一文件时会抛
+       WinError 5/32；此时视作"已被处理"，本轮返回 False，由调用方继续轮询。
+    """
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    age = time.time() - st.st_mtime
+    if age <= stale_after:
+        return False
+    try:
+        holder = path.read_text(encoding="ascii", errors="replace").strip()
+    except OSError:
+        holder = ""
+
+    claim = _acquire_reclaimer(path, stale_after)
+    if claim is None:
+        return False
+    try:
+        try:
+            st2 = path.stat()
+            holder2 = path.read_text(encoding="ascii", errors="replace").strip()
+        except FileNotFoundError:
+            return True  # 已被别人回收
+        except OSError:
+            return False
+        if (st2.st_mtime_ns, holder2) != (st.st_mtime_ns, holder):
+            # 锁已被重建（或内容被改写）：放弃回收，绝不删新鲜锁
+            logger.warning("陈旧锁判定后锁已被替换，放弃本轮回收: %s", path)
+            return False
+        logger.warning(
+            "模型注册表写锁已存在 %.0f 秒（持有者「%s」），视为陈旧锁并回收: %s",
+            age,
+            holder or "未知",
+            path,
+        )
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except PermissionError:
+            logger.warning("回收陈旧锁时文件仍被占用，本轮放弃（下轮重试）: %s", path)
+            return False
+        return True
+    finally:
+        _release_claim(claim)
+
+
+@contextmanager
+def registry_lock(
+    base: Optional[Path] = None,
+    timeout: Optional[float] = None,
+    stale_after: float = STALE_LOCK_SECONDS,
+):
+    """独占写锁（跨进程 + 跨线程，靠 `O_CREAT|O_EXCL` 的文件存在性）。
+
+    - 拿不到就轮询，超过 `timeout`（默认 `DEFAULT_LOCK_TIMEOUT`）抛
+      `RegistryLockTimeout`——**不静默降级为无锁写**，否则又会回到互相覆盖。
+    - 释放时校验内容仍是自己的 token：若锁已被别人当陈旧锁回收并重建，
+      不动别人的锁（否则会放行第三个写者）。
+    """
+    path = lock_path(base)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    wait = DEFAULT_LOCK_TIMEOUT if timeout is None else float(timeout)
+    deadline = time.monotonic() + max(wait, 0.0)
+    token = f"{os.getpid()} {time.time_ns()}"
+    fd: Optional[int] = None
+    while True:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            if _break_if_stale(path, stale_after):
+                continue
+            if time.monotonic() >= deadline:
+                raise RegistryLockTimeout(
+                    f"等待模型注册表写锁超时（{wait:.2f}s）: {path}"
+                )
+            time.sleep(LOCK_POLL_SECONDS)
+    try:
+        try:
+            os.write(fd, token.encode("ascii"))
+        except OSError:
+            # 写 token 失败（磁盘满 / 句柄异常）：必须删掉自己刚建的空锁，
+            # 否则它会以"新鲜锁"身份把所有写者挡住整整 STALE_LOCK_SECONDS（评审 S1）。
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd = None
+            try:
+                path.unlink()
+            except OSError:
+                # unlink 也失败（Windows 上文件仍被别的进程 open）：把 mtime 拨到 0，
+                # 让下一个写者**立刻**判定陈旧并回收，而不是被挡满 STALE_LOCK_SECONDS。
+                try:
+                    os.utime(path, (0, 0))
+                except OSError:
+                    logger.warning(
+                        "写 token 失败且无法清理锁文件（可能需要人工删除）: %s", path
+                    )
+            raise
+        os.close(fd)
+        fd = None
+        yield path
+    finally:
+        if fd is not None:  # 写入 token 失败（磁盘满等）
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            current = path.read_text(encoding="ascii", errors="replace").strip()
+        except OSError:
+            current = None
+        if current == token:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        elif current is not None:
+            logger.warning(
+                "注册表写锁已被他人接管（原 token「%s」，现「%s」），跳过释放: %s",
+                token,
+                current or "（空）",
+                path,
+            )
 
 
 def artifact_id(path: Path | str) -> str:
@@ -87,24 +284,33 @@ def record(
     path: Path | str,
     meta: Optional[Dict[str, Any]] = None,
     base: Optional[Path] = None,
+    timeout: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """登记一个工件（训练侧调用）。登记 ≠ 审批。"""
+    """登记一个工件（训练侧调用）。登记 ≠ 审批。
+
+    读改写全程持 `registry_lock`：并发登记否则会互相覆盖（后写者抹掉先写者条目）。
+
+    注意：内容哈希 `artifact_id()` 在**锁外**计算（10MB 工件约 100ms，不该占着锁）。
+    代价是极端情况下"登记的 sha"与"最终落盘内容"可能不一致——工件在哈希之后被
+    覆盖时可复现；`resolve()` 每次加载都会重算并与 id 比对，因此不会加载错内容。
+    """
     path = Path(path)
     aid = artifact_id(path)
-    data = load(base)
-    entries = data["entries"]
-    prev = entries.get(aid, {})
-    entry = {
-        "id": aid,
-        "file": path.name,
-        "size": path.stat().st_size,
-        "recorded_at": prev.get("recorded_at")
-        or datetime.now().isoformat(timespec="seconds"),
-    }
-    for key, value in (meta or {}).items():
-        entry[key] = value
-    entries[aid] = entry
-    save(data, base)
+    with registry_lock(base, timeout):
+        data = load(base)
+        entries = data["entries"]
+        prev = entries.get(aid, {})
+        entry = {
+            "id": aid,
+            "file": path.name,
+            "size": path.stat().st_size,
+            "recorded_at": prev.get("recorded_at")
+            or datetime.now().isoformat(timespec="seconds"),
+        }
+        for key, value in (meta or {}).items():
+            entry[key] = value
+        entries[aid] = entry
+        save(data, base)
     return entry
 
 
@@ -162,20 +368,22 @@ def approve(
     aid: str,
     actor: str = "operator",
     base: Optional[Path] = None,
+    timeout: Optional[float] = None,
 ) -> Dict[str, Any]:
     """把某个已登记工件设为线上审批版本（记入 history 以便回滚）。"""
-    data = load(base)
-    if aid not in data["entries"]:
-        raise KeyError(f"未登记的工件 id: {aid}")
-    old = data.get("approved")
-    if old != aid:
-        # 首次审批也入 history（`from=None`），否则"审批能被回滚"只在第二次之后才成立
-        data.setdefault("history", []).append(
-            {"from": old, "to": aid, "actor": actor,
-             "at": datetime.now().isoformat(timespec="seconds")}
-        )
-    data["approved"] = aid
-    save(data, base)
+    with registry_lock(base, timeout):
+        data = load(base)
+        if aid not in data["entries"]:
+            raise KeyError(f"未登记的工件 id: {aid}")
+        old = data.get("approved")
+        if old != aid:
+            # 首次审批也入 history（`from=None`），否则"审批能被回滚"只在第二次之后才成立
+            data.setdefault("history", []).append(
+                {"from": old, "to": aid, "actor": actor,
+                 "at": datetime.now().isoformat(timespec="seconds")}
+            )
+        data["approved"] = aid
+        save(data, base)
     return {"approved": aid, "previous": old}
 
 
@@ -183,6 +391,7 @@ def rollback(
     actor: str = "operator",
     base: Optional[Path] = None,
     target: Optional[str] = None,
+    timeout: Optional[float] = None,
 ) -> Dict[str, Any]:
     """回滚：回到"当前 approved 是由哪一次审批产生的"之前的状态。
 
@@ -190,26 +399,27 @@ def rollback(
     A→B→C 之后得到 B→C（回摆）。正确做法是**反向扫描最后一条非 rollback、
     且 `to` 等于当前 approved 的审批记录**，取它的 `from`。
     """
-    data = load(base)
-    history: List[Dict[str, Any]] = list(data.get("history") or [])
-    old = data.get("approved")
-    if target is None:
-        if not history:
-            raise KeyError("没有可回滚的历史记录")
-        for item in reversed(history):
-            if item.get("rollback"):
-                continue
-            if item.get("to") == old:
-                target = item.get("from")
-                break
+    with registry_lock(base, timeout):
+        data = load(base)
+        history: List[Dict[str, Any]] = list(data.get("history") or [])
+        old = data.get("approved")
         if target is None:
-            raise KeyError("没有与当前 approved 对应的历史记录，无法推断回滚目标")
-    if target not in data["entries"]:
-        raise KeyError(f"目标 id 未登记: {target}")
-    data["approved"] = target
-    data.setdefault("history", []).append(
-        {"from": old, "to": target, "actor": actor, "rollback": True,
-         "at": datetime.now().isoformat(timespec="seconds")}
-    )
-    save(data, base)
+            if not history:
+                raise KeyError("没有可回滚的历史记录")
+            for item in reversed(history):
+                if item.get("rollback"):
+                    continue
+                if item.get("to") == old:
+                    target = item.get("from")
+                    break
+            if target is None:
+                raise KeyError("没有与当前 approved 对应的历史记录，无法推断回滚目标")
+        if target not in data["entries"]:
+            raise KeyError(f"目标 id 未登记: {target}")
+        data["approved"] = target
+        data.setdefault("history", []).append(
+            {"from": old, "to": target, "actor": actor, "rollback": True,
+             "at": datetime.now().isoformat(timespec="seconds")}
+        )
+        save(data, base)
     return {"approved": target, "previous": old}
