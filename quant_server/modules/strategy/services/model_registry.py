@@ -41,6 +41,9 @@ LOCK_SUFFIX = ".lock"
 DEFAULT_LOCK_TIMEOUT = 10.0
 STALE_LOCK_SECONDS = 300.0
 LOCK_POLL_SECONDS = 0.01
+# Windows delete-pending 抢锁失败的容忍预算：窗口在毫秒级，给 1s 足够；
+# 超时仍失败则视为真没权限（只读目录 / ACL），抛出原始 PermissionError。
+PERMISSION_RETRY_SECONDS = 1.0
 
 
 class RegistryLockTimeout(RuntimeError):
@@ -74,6 +77,19 @@ def _release_claim(claim: Path) -> None:
         pass
 
 
+_WARNED_CLAIMS: set = set()
+
+
+def _warn_claim_failure(claim: Path, exc: BaseException) -> None:
+    """回收声明抢失败只**每个锁路径**告警一次（评审二轮 S3：10ms 轮询会刷屏）。"""
+    key = str(claim)
+    if key in _WARNED_CLAIMS:
+        logger.debug("抢回收者声明仍失败（已告警过）: %s: %s", claim, exc)
+        return
+    _WARNED_CLAIMS.add(key)
+    logger.warning("抢回收者声明失败（本轮不回收陈旧锁）: %s: %s", claim, exc)
+
+
 def _acquire_reclaimer(path: Path, stale_after: float) -> Optional[Path]:
     """抢"回收者"身份（`O_EXCL`）。抢不到返回 None：别人正在回收，让给他。
 
@@ -90,7 +106,8 @@ def _acquire_reclaimer(path: Path, stale_after: float) -> Optional[Path]:
         if age > stale_after:
             _release_claim(claim)
         return None
-    except OSError:
+    except OSError as exc:  # 权限/磁盘异常：本轮不回收，但要留痕（评审 S3）
+        _warn_claim_failure(claim, exc)
         return None
     try:
         os.close(fd)
@@ -173,13 +190,33 @@ def registry_lock(
     path.parent.mkdir(parents=True, exist_ok=True)
     wait = DEFAULT_LOCK_TIMEOUT if timeout is None else float(timeout)
     deadline = time.monotonic() + max(wait, 0.0)
+    perm_deadline: Optional[float] = None
     token = f"{os.getpid()} {time.time_ns()}"
     fd: Optional[int] = None
     while True:
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             break
-        except FileExistsError:
+        except (FileExistsError, PermissionError) as exc:
+            if isinstance(exc, PermissionError):
+                # Windows 特有：锁文件的**目录项处于待删除态（delete-pending）**时，
+                # `CreateFile`（即 os.open）返回 ERROR_ACCESS_DENIED（PermissionError）
+                # 而不是 EEXIST。持有待删除目录项的可能是杀软/索引器/以 delete-share
+                # 打开文件的进程——**不断言具体持有者**。语义上它就是「此刻拿不到锁」，
+                # 按忙等重试（实测窗口毫秒级，最长 78ms / 1152 次登记）。
+                # 但真没权限（只读目录 / ACL）也会报同一个 errno，所以给重试一个
+                # 小预算：超了就把原始 PermissionError 抛出去，别熬成“等锁超时”。
+                now = time.monotonic()
+                if perm_deadline is None:
+                    # 预算不得越过调用方给的等锁上限：`timeout < PERMISSION_RETRY_SECONDS`
+                    # 时也要在 deadline 先到时抛原始 PermissionError（评审 M2）——
+                    # 否则短 timeout 会抛「等锁超时」，而当时根本没人持锁，误导排障。
+                    # 上限直接取 deadline：权限窗口可能在等了 0.9s 之后才出现，
+                    # 那时 `now + 预算` 会越过 deadline，先撞出「等锁超时」的误导消息
+                    # （评审二轮 M2 尾部实测）。取 min(…, deadline) 后仍抛原始异常。
+                    perm_deadline = min(now + PERMISSION_RETRY_SECONDS, deadline)
+                if now >= perm_deadline:
+                    raise
             if _break_if_stale(path, stale_after):
                 continue
             if time.monotonic() >= deadline:
@@ -228,6 +265,23 @@ def registry_lock(
                 path.unlink()
             except FileNotFoundError:
                 pass
+            except PermissionError:
+                # Windows：别的进程此刻正 open 这个锁文件（例如陈旧锁判定里的
+                # read_text），unlink 报 WinError 32。**不能让它从 finally 冒出**——
+                # 否则块内已成功的写入会被调用方当成失败（评审 S2）：
+                # 把 mtime 拨到 0 让下一个写者立刻判定陈旧并回收，只留一条 WARNING。
+                try:
+                    os.utime(path, (0, 0))
+                except OSError:
+                    # utime 也失败：锁会以**新鲜** mtime 留在盘上，下一个写者要等满
+                    # STALE_LOCK_SECONDS 才能回收 —— 必须 ERROR 级别，别谎称已标记。
+                    logger.error(
+                        "释放锁失败且无法标记陈旧（锁残留，需人工删除）: %s", path
+                    )
+                else:
+                    logger.warning(
+                        "释放锁时文件仍被占用，已标记为陈旧待回收: %s", path
+                    )
         elif current is not None:
             logger.warning(
                 "注册表写锁已被他人接管（原 token「%s」，现「%s」），跳过释放: %s",

@@ -416,3 +416,163 @@ def test_cross_process_records_do_not_lose_entries(tmp_path):
     entries = reg.load(models)["entries"]
     assert len(entries) == 6
     assert not lock.exists()
+
+# ---------------------------------------------------------------------------
+# T4-6.4.2：Windows delete-pending 窗口内 O_CREAT|O_EXCL 会报 PermissionError(13)
+# ---------------------------------------------------------------------------
+
+
+def _patch_open_lock_only(monkeypatch, fake):
+    """只拦“.lock”文件的 os.open，其余走真实实现（避免污染读写 JSON 的调用）。"""
+    real_open = os.open
+
+    def _open(path, flags, *args, **kwargs):
+        if str(path).endswith(reg.LOCK_SUFFIX):
+            # S5：seam 只覆盖真正的锁文件，避免误拦别的库的同名后缀文件
+            assert str(path) == str(reg.lock_path())
+            return fake(path, flags, real_open)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(reg.os, "open", _open)
+
+
+def test_permission_error_within_budget_retries_then_succeeds(reg_dir, monkeypatch):
+    """delete-pending 竞态：前两次 PermissionError，第三次成功 → 锁照常拿到并释放。"""
+    calls = {"n": 0}
+
+    def fake(path, flags, real_open):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_open(path, flags)
+
+    _patch_open_lock_only(monkeypatch, fake)
+    with reg.registry_lock() as lockfile:
+        assert lockfile.exists()
+    assert calls["n"] == 3
+    assert not reg.lock_path().exists()
+
+
+def test_persistent_permission_error_raises_original_not_timeout(reg_dir, monkeypatch):
+    """只读目录 / ACL 拒绝：预算耗尽抛原始 PermissionError，不能伪装成等锁超时。"""
+    monkeypatch.setattr(reg, "PERMISSION_RETRY_SECONDS", 0.05)
+
+    def fake(path, flags, real_open):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    _patch_open_lock_only(monkeypatch, fake)
+    started = time.monotonic()
+    with pytest.raises(PermissionError, match="Permission denied"):
+        with reg.registry_lock(timeout=30):
+            pass
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0, f"真权限问题必须快速失败，实测 {elapsed:.2f}s"
+
+
+def test_permission_retry_budget_is_module_constant(reg_dir, monkeypatch):
+    """预算可替换：预算设 0.2 → 真权限失败耗时落在 [0.15, 0.8)（有下界才杀得掉写死的数字）。"""
+    monkeypatch.setattr(reg, "PERMISSION_RETRY_SECONDS", 0.2)
+
+    def fake(path, flags, real_open):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    _patch_open_lock_only(monkeypatch, fake)
+    started = time.monotonic()
+    with pytest.raises(PermissionError):
+        with reg.registry_lock(timeout=30):
+            pass
+    elapsed = time.monotonic() - started
+    assert 0.15 <= elapsed < 0.35, f"预算 0.2s 实测 {elapsed:.3f}s"
+
+
+def test_live_lock_still_times_out(reg_dir):
+    """活锁（token 新鲜）仍走既有轮询 → RegistryLockTimeout（FileExistsError 路径不变）。"""
+    lock = reg.lock_path()
+    lock.write_text(f"{os.getpid()} {time.time_ns()}", encoding="ascii")
+    started = time.monotonic()
+    with pytest.raises(reg.RegistryLockTimeout):
+        with reg.registry_lock(timeout=0.05):
+            pass
+    assert time.monotonic() - started < 5.0
+    assert lock.exists(), "超时不得删掉别人的锁"
+
+
+def test_short_timeout_raises_permission_not_lock_timeout(reg_dir, monkeypatch):
+    """M2：timeout 比权限预算短时，仍抛原始 PermissionError（不能伪装成「等锁超时」）。"""
+    monkeypatch.setattr(reg, "PERMISSION_RETRY_SECONDS", 1.0)
+
+    def fake(path, flags, real_open):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    _patch_open_lock_only(monkeypatch, fake)
+    started = time.monotonic()
+    with pytest.raises(PermissionError, match="Permission denied"):
+        with reg.registry_lock(timeout=0.1):
+            pass
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.5, f"timeout=0.1 应≈0.1s 失败，实测 {elapsed:.2f}s"
+
+
+def test_stale_lock_reclaimed_even_when_open_raises_permission(reg_dir, monkeypatch):
+    """S1：PermissionError + 陈旧锁 → 仍走 _break_if_stale 回收，然后成功拿到锁。
+
+    删掉 PermissionError 分支里的 `_break_if_stale` 调用（评审变异 W3）此用例必红。
+    """
+    lock = reg.lock_path()
+    lock.write_text("99999 stale", encoding="ascii")
+    os.utime(lock, (0, 0))  # mtime 拨到 1970 → 远超 STALE_LOCK_SECONDS
+    calls = {"n": 0}
+
+    def fake(path, flags, real_open):
+        calls["n"] += 1
+        if os.path.exists(path):  # 锁还在 → 模拟 delete-pending / 占用
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_open(path, flags)
+
+    _patch_open_lock_only(monkeypatch, fake)
+    with reg.registry_lock(timeout=5) as lockfile:
+        assert lockfile.exists()
+        assert lockfile.read_text(encoding="ascii").startswith(str(os.getpid()))
+    assert calls["n"] >= 2, calls
+    assert not lock.exists()
+
+
+def test_release_permission_error_does_not_mask_success(reg_dir, monkeypatch):
+    """S2：释放锁时 unlink 抛 PermissionError（别人正 open）→ 不冒泡、把 mtime 拨 0。
+
+    旧代码只捕 FileNotFoundError，此时 finally 会把 PermissionError 抛给调用方，
+    块内**已成功**的写盘被误判为失败（重试还会重复登记）。
+    """
+    real_unlink = Path.unlink
+
+    def fake_unlink(self, *args, **kwargs):
+        if str(self) == str(reg.lock_path()):
+            raise PermissionError(32, "The process cannot access the file", str(self))
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fake_unlink)
+    with reg.registry_lock(timeout=2) as lockfile:
+        pass  # 块内正常完成
+    assert lockfile.exists(), "unlink 失败时锁文件当然还在"
+    assert time.time() - lockfile.stat().st_mtime > 1000, "必须被标记为陈旧（mtime≈0）"
+
+
+def test_late_permission_window_still_raises_permission(reg_dir, monkeypatch):
+    """M2 尾部：等了 0.9s 才进权限窗口（timeout=1.0）→ 仍抛 PermissionError。
+
+    只把预算写成 `now + 预算`（不取 min(deadline)）时，perm_deadline 会越过 deadline，
+    先撞出「等待写锁超时」——可当时锁已释放，消息误导排障。
+    """
+    monkeypatch.setattr(reg, "PERMISSION_RETRY_SECONDS", 1.0)
+    started = time.monotonic()
+
+    def fake(path, flags, real_open):
+        waited = time.monotonic() - started
+        if waited < 0.9:
+            raise FileExistsError(17, "File exists", str(path))
+        raise PermissionError(13, "Permission denied", str(path))
+
+    _patch_open_lock_only(monkeypatch, fake)
+    with pytest.raises(PermissionError, match="Permission denied"):
+        with reg.registry_lock(timeout=1.0):
+            pass
