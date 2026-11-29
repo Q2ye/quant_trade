@@ -5,8 +5,16 @@
   "status": "DONE",
   "created": "2026-11-29",
   "updated": "2026-11-29",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "d91c1aa"
+  ],
+  "scope": [
+    "quant_server/scripts/ops/model_registry.py",
+    "quant_server/modules/strategy/services/training_service.py",
+    "quant_server/tests/scripts/test_ops_model_registry_lock_timeout.py",
+    "quant_server/tests/modules/test_strategy/test_training_summary_n_train.py",
+    "docs/09-交付记录/REQ-20261129-t464-lock-timeout"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-29 10:35",
