@@ -5,8 +5,17 @@
   "status": "DONE",
   "created": "2026-11-29",
   "updated": "2026-11-29",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "6843a24"
+  ],
+  "scope": [
+    "quant_server/modules/strategy/services/model_registry.py",
+    "quant_server/tests/modules/test_strategy/test_model_registry_lock.py",
+    "docs/09-交付记录/REQ-20261129-t463-registry-lock/04-验证.md",
+    "docs/review/18-二期可执行任务清单-2026-11.md",
+    "docs/09-交付记录/INDEX.md",
+    "docs/09-交付记录/REQ-20261129-t463-registry-lock/meta.json"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-29 01:08",
