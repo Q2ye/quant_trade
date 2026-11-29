@@ -391,7 +391,7 @@ def _default_db_config() -> dict:
         "host": db.HOST,
         "port": int(db.PORT),
         "user": db.USER,
-        "password": db.PASSWORD,
+        "password": db.password_plain,
         "database": db.NAME,
     }
 

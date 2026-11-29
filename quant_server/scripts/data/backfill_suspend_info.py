@@ -85,7 +85,7 @@ def _get_db_config() -> dict:
     from shared.config.config_manager import config
     db = config.settings.DATABASE
     return {"host": db.HOST, "port": int(db.PORT), "user": db.USER,
-            "password": db.PASSWORD, "database": db.NAME}
+            "password": db.password_plain, "database": db.NAME}
 
 
 def _to_date(v: Any) -> Optional[date]:

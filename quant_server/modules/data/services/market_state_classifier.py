@@ -53,7 +53,7 @@ def _get_db_config() -> dict:
     db = config.settings.DATABASE
     return {
         "host": db.HOST, "port": int(db.PORT),
-        "user": db.USER, "password": db.PASSWORD,
+        "user": db.USER, "password": db.password_plain,
         "database": db.NAME,
     }
 

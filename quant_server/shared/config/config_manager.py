@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import yaml
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
@@ -121,7 +121,9 @@ class DatabaseSettings(BaseSettings):
 	HOST: str = "localhost"
 	PORT: int = 5432
 	USER: str = "postgres"
-	PASSWORD: str = ""
+	# 2026-11-29（T3-2.2）：口令改 `SecretStr`，`repr()` / `model_dump()` /
+	# 异常栈里只会出现 `**********`；需要真实口令的地方一律走 `password_plain`。
+	PASSWORD: SecretStr = SecretStr("")
 	NAME: str = "quant_signals"
 
 	# 连接池配置
@@ -140,10 +142,25 @@ class DatabaseSettings(BaseSettings):
 		extra="ignore"
 	)
 
+	@property
+	def password_plain (self) -> str:
+		"""口令明文（唯一出口）。
+
+		`PASSWORD` 是 `SecretStr`：`repr()` / `model_dump()` / 异常栈里只会出现 `**********`。
+		需要真实口令的地方（连接 URL、驱动参数）一律读这里，不要直接读 `PASSWORD`。
+
+		pydantic 默认 `validate_assignment=False`，`setattr` 塞进来的裸 str 会被原样保留，
+		因此这里同时兜住 `SecretStr` 与 `str` 两种形态。
+		"""
+		value = self.PASSWORD
+		if isinstance(value, SecretStr):
+			return value.get_secret_value()
+		return str(value or "")
+
 	@model_validator(mode="after")
 	def _warn_password_presence (self) -> "DatabaseSettings":
 		"""口令缺失/过弱时告警（只打日志，不改字段、不抛异常）。"""
-		password = (self.PASSWORD or "").strip()
+		password = self.password_plain.strip()
 		if not password:
 			# 只有"本类对应的任何口令源都不存在"才告警：`scripts/_db_env.py` 等先构造默认对象、
 			# 再按 DEV_/PROD_ 前缀覆盖，此时环境里其实有口令 → 不应误报。
@@ -170,9 +187,9 @@ class DatabaseSettings(BaseSettings):
 	def url (self) -> str:
 		"""获取数据库连接URL"""
 		if self.TYPE == DatabaseType.POSTGRESQL:
-			return f"postgresql://{self.USER}:{self.PASSWORD}@{self.HOST}:{self.PORT}/{self.NAME}"
+			return f"postgresql://{self.USER}:{self.password_plain}@{self.HOST}:{self.PORT}/{self.NAME}"
 		elif self.TYPE == DatabaseType.MYSQL:
-			return f"mysql://{self.USER}:{self.PASSWORD}@{self.HOST}:{self.PORT}/{self.NAME}"
+			return f"mysql://{self.USER}:{self.password_plain}@{self.HOST}:{self.PORT}/{self.NAME}"
 		else:
 			return f"sqlite:///{self.NAME}.db"
 
@@ -180,9 +197,9 @@ class DatabaseSettings(BaseSettings):
 	def async_url (self) -> str:
 		"""获取异步数据库连接URL"""
 		if self.TYPE == DatabaseType.POSTGRESQL:
-			return f"postgresql+asyncpg://{self.USER}:{self.PASSWORD}@{self.HOST}:{self.PORT}/{self.NAME}"
+			return f"postgresql+asyncpg://{self.USER}:{self.password_plain}@{self.HOST}:{self.PORT}/{self.NAME}"
 		elif self.TYPE == DatabaseType.MYSQL:
-			return f"mysql+aiomysql://{self.USER}:{self.PASSWORD}@{self.HOST}:{self.PORT}/{self.NAME}"
+			return f"mysql+aiomysql://{self.USER}:{self.password_plain}@{self.HOST}:{self.PORT}/{self.NAME}"
 		else:
 			return f"sqlite+aiosqlite:///{self.NAME}.db"
 
@@ -195,7 +212,7 @@ class ReadOnlyDatabaseSettings(DatabaseSettings):
 	"""
 
 	USER: str = "quant_ro"
-	PASSWORD: str = ""
+	# `PASSWORD` 继承父类的 `SecretStr`，此处不得再声明（会覆盖类型）。
 	NAME: str = "quant_signals"
 
 	model_config = SettingsConfigDict(
@@ -209,6 +226,18 @@ class ReadOnlyDatabaseSettings(DatabaseSettings):
 		"""只读库只认 `DB_RO_PASSWORD`（不因主库配了口令而放过）。"""
 		return _RO_PASSWORD_SOURCES
 
+
+def _plain_password (value: Any) -> Any:
+	"""把 `SecretStr` 还原成明文（REQ-20261129-t322 评审 F1 的根因修复）。
+
+	`resolve_database_env` 的契约是「纯字符串逻辑」：调用方会直接 f-string 拼连接串
+	（`scripts/_db_env.py:76`、`scripts/ops/*.py`）。若 `base` 来自
+	`DatabaseSettings().model_dump()`，其中的 `PASSWORD` 是 `SecretStr`，直接拼接会得到
+	`**********` 而不是口令——连库失败且看不出原因。故在解析出口统一归一。
+	"""
+	if isinstance(value, SecretStr):
+		return value.get_secret_value()
+	return value
 
 def resolve_database_env (
 	env: str,
@@ -230,7 +259,10 @@ def resolve_database_env (
 			"HOST": getenv("DEV_DB_HOST") or getenv("DB_DEV_HOST") or base.get("HOST"),
 			"PORT": int(getenv("DEV_DB_PORT") or getenv("DB_DEV_PORT") or base.get("PORT", 5432)),
 			"USER": getenv("DEV_DB_USER") or getenv("DB_DEV_USER") or base.get("USER"),
-			"PASSWORD": getenv("DEV_DB_PASSWORD") or getenv("DB_DEV_PASSWORD") or base.get("PASSWORD"),
+			"PASSWORD": _plain_password(
+				getenv("DEV_DB_PASSWORD") or getenv("DB_DEV_PASSWORD")
+				or base.get("PASSWORD")
+			),
 			"NAME": getenv("DEV_DB_NAME") or getenv("DB_DEV_NAME") or "quant_signals",
 			"POOL_SIZE": int(getenv("DEV_DB_POOL_SIZE") or getenv("DB_DEV_POOL_SIZE")
 			                 or base.get("POOL_SIZE", 10)),
@@ -249,7 +281,7 @@ def resolve_database_env (
 		"HOST": getenv("PROD_DB_HOST", base.get("HOST")),
 		"PORT": int(getenv("PROD_DB_PORT") or base.get("PORT", 5432)),
 		"USER": getenv("PROD_DB_USER", base.get("USER")),
-		"PASSWORD": getenv("PROD_DB_PASSWORD", base.get("PASSWORD")),
+		"PASSWORD": _plain_password(getenv("PROD_DB_PASSWORD", base.get("PASSWORD"))),
 		"NAME": getenv("PROD_DB_NAME", "quant_signals"),
 		"POOL_SIZE": int(getenv("PROD_DB_POOL_SIZE") or base.get("POOL_SIZE", 10)),
 		"MAX_OVERFLOW": int(getenv("PROD_DB_MAX_OVERFLOW") or base.get("MAX_OVERFLOW", 5)),
@@ -666,20 +698,22 @@ class ConfigSettings(BaseSettings):
 			"HOST": self.DATABASE.HOST,
 			"PORT": self.DATABASE.PORT,
 			"USER": self.DATABASE.USER,
-			"PASSWORD": self.DATABASE.PASSWORD,
+			"PASSWORD": self.DATABASE.password_plain,
 			"NAME": self.DATABASE.NAME,
 			"POOL_SIZE": self.DATABASE.POOL_SIZE,
 			"MAX_OVERFLOW": self.DATABASE.MAX_OVERFLOW,
 		}
 		values, missing = resolve_database_env(env, base)
 		for key, value in values.items():
-			setattr(self.DATABASE, key, value)
+			# `PASSWORD` 是 `SecretStr` 且 pydantic 默认 `validate_assignment=False`：
+			# 直接 setattr 会把裸 str 塞回去，`repr()` 立刻重新泄漏明文。
+			setattr(self.DATABASE, key, SecretStr(value or "") if key == "PASSWORD" else value)
 
 		# 2026-11-27（T3-2）：`setattr` 不会触发 pydantic validator，而真实启动路径下的口令
 		# 恰恰来自 `DEV_DB_PASSWORD` / `PROD_DB_PASSWORD`（构造期 `env_prefix="DB_"` 读不到），
 		# 因此这里必须**按解析后的最终口令**再判一次，否则"口令偏弱"在真实启动时永远静默。
 		# 重复告警由 `_warn_password_strength` 的 (label, 口令) 去重兜住。
-		_warn_password_strength(self.DATABASE.PASSWORD)
+		_warn_password_strength(self.DATABASE.password_plain)
 
 		if env == "development":
 			logger.info(f"使用开发环境数据库配置: {self.DATABASE.NAME}")
@@ -911,6 +945,14 @@ class ConfigManager:
 			配置字典
 		"""
 		settings_dict = self._settings.model_dump()
+		# 2026-11-29（T3-2.2 评审 F4）：`model_dump()` 返回的是 `SecretStr` 对象——打印安全，
+		# 但不能 `json.dumps`（`get_config("all")` 改 `SecretStr` 后因此不可序列化）。
+		# 这里显式换成字符串；用与 `get_config("database")` 相同的脱敏标记，避免同一份
+		# 配置出现两种掩码（`**********` 与 `***REDACTED***`）。
+		database_cfg = settings_dict.get("DATABASE")
+		if isinstance(database_cfg, dict) and "PASSWORD" in database_cfg:
+			plain = getattr(self._settings.DATABASE, "password_plain", "")
+			database_cfg["PASSWORD"] = "***REDACTED***" if plain else ""
 
 		if config_type == "system":
 			return {
@@ -974,12 +1016,16 @@ class ConfigManager:
 		Returns:
 			数据库配置字典
 		"""
+		password = self.get("DATABASE.PASSWORD")
+		if isinstance(password, SecretStr):
+			password = password.get_secret_value()
 		return {
 			"type": self.get("DATABASE.TYPE"),
 			"host": self.get("DATABASE.HOST"),
 			"port": self.get("DATABASE.PORT"),
 			"user": self.get("DATABASE.USER"),
-			"password": self.get("DATABASE.PASSWORD"),
+			# 该字典的用途是"展示/诊断"，口令不外发（2026-11-29 T3-2.2）。
+			"password": "***REDACTED***" if password else "",
 			"name": self.get("DATABASE.NAME")
 		}
 

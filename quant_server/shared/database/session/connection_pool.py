@@ -94,13 +94,13 @@ class ConnectionPoolManager:
 		if db_type == "postgresql":
 			return (
 				f"postgresql+asyncpg://{config.settings.DATABASE.USER}:"
-				f"{config.settings.DATABASE.PASSWORD}@{config.settings.DATABASE.HOST}:"
+				f"{config.settings.DATABASE.password_plain}@{config.settings.DATABASE.HOST}:"
 				f"{config.settings.DATABASE.PORT}/{config.settings.DATABASE.NAME}"
 			)
 		elif db_type == "mysql":
 			return (
 				f"mysql+aiomysql://{config.settings.DATABASE.USER}:"
-				f"{config.settings.DATABASE.PASSWORD}@{config.settings.DATABASE.HOST}:"
+				f"{config.settings.DATABASE.password_plain}@{config.settings.DATABASE.HOST}:"
 				f"{config.settings.DATABASE.PORT}/{config.settings.DATABASE.NAME}"
 				"?charset=utf8mb4"
 			)

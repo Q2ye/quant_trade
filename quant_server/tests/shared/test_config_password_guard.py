@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from pydantic import SecretStr
+
 from shared.config.config_manager import DatabaseSettings, resolve_database_env
 
 _PASSWORD_SOURCES = (
@@ -48,8 +50,11 @@ def _warnings(caplog: pytest.LogCaptureFixture) -> str:
 
 
 def test_default_password_is_empty_not_a_literal():
-    """默认值必须是空串：代码里不能有可用的兜底口令。"""
-    assert DatabaseSettings.model_fields["PASSWORD"].default == ""
+    """默认值必须是空口令：代码里不能有可用的兜底口令。"""
+    # 2026-11-29（T3-2.2）：字段类型改 `SecretStr`，意图不变（默认不可用）。
+    default = DatabaseSettings.model_fields["PASSWORD"].default
+    assert isinstance(default, SecretStr)
+    assert default.get_secret_value() == ""
 
 
 def test_config_module_has_no_password_literal():
@@ -136,7 +141,7 @@ def test_resolved_prefixed_password_is_warned_on_real_startup_path(monkeypatch, 
     with caplog.at_level(logging.WARNING):
         settings = ConfigSettings()
 
-    assert settings.DATABASE.PASSWORD == "123456"
+    assert settings.DATABASE.password_plain == "123456"
     assert "强度不足" in _warnings(caplog)
     assert "常见弱口令" in _warnings(caplog)
 
@@ -171,7 +176,7 @@ def test_strong_db_password_overridden_by_weak_prefixed_password_is_warned(monke
     with caplog.at_level(logging.WARNING):
         settings = ConfigSettings()
 
-    assert settings.DATABASE.PASSWORD == "123456"
+    assert settings.DATABASE.password_plain == "123456"
     assert "强度不足" in _warnings(caplog)
 
 
@@ -186,7 +191,7 @@ def test_legacy_db_dev_password_name_is_accepted_without_false_alarm(monkeypatch
     with caplog.at_level(logging.WARNING):
         settings = ConfigSettings()
 
-    assert settings.DATABASE.PASSWORD == "Str0ng-Random-Pass-9f3c"
+    assert settings.DATABASE.password_plain == "Str0ng-Random-Pass-9f3c"
     assert "未配置" not in _warnings(caplog)
 
 

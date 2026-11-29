@@ -45,7 +45,7 @@ def _pg_conn_cfg() -> Dict[str, Any]:
         "host": db.HOST,
         "port": int(db.PORT),
         "user": db.USER,
-        "password": db.PASSWORD,
+        "password": db.password_plain,
         "database": db.NAME,
     }
 
