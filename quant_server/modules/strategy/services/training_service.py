@@ -831,6 +831,15 @@ class TrainingService:
                     },
                 )
                 logger.info("模型已登记: id=%s file=%s", _entry["id"], model_path.name)
+            except model_registry.RegistryLockTimeout as _lock_exc:
+                # T4-6.4：撞锁是可自愈的时序问题（另一进程正在写注册表），不是数据/代码
+                # 缺陷——降为 WARNING，并给出可直接复制的补登记命令（工件已落盘，不能丢）。
+                logger.warning(
+                    "模型登记跳过：另一进程正在写入注册表（%s）——工件已落盘，稍后可用 "
+                    "`python quant_server/scripts/ops/model_registry.py --record %s` 补登记",
+                    _lock_exc,
+                    model_path,
+                )
             except Exception as _reg_exc:  # 登记失败不应丢掉已落盘的工件
                 logger.error("模型登记失败（工件已落盘，需手工 record）: %s", _reg_exc)
             if progress_callback:

@@ -299,3 +299,111 @@ def test_interfaces_declare_no_index_signature():
         stripped = "\n".join(line.split("//", 1)[0] for line in block.splitlines())
         hit = search(_INDEX_SIGNATURE_RE, stripped)
         assert not hit, f"{name} 出现索引成员：{hit.group(0) if hit else ''}"
+
+
+# ---------------------------------------------------------------------------
+# T4-6.4：登记阶段撞锁（`RegistryLockTimeout`）的可诊断行为
+# 复用本文件既有的 `_FakeConn` / `_BoundModel` / 帧构造函数，避免再复制一套桩。
+# ---------------------------------------------------------------------------
+
+
+def _run_training_with_registry(monkeypatch, tmp_path, record_impl):
+    """跑一次训练；`record_impl` 决定 `model_registry.record` 的行为。"""
+    import asyncpg
+
+    async def _connect(**kwargs):
+        return _FakeConn()
+
+    monkeypatch.setattr(asyncpg, "connect", _connect)
+    monkeypatch.setattr(ts_mod, "MODEL_DIR", tmp_path / "models")
+    monkeypatch.setattr(ts_mod.model_registry, "record", record_impl)
+
+    svc = ts_mod.TrainingService(db_config={})
+
+    async def _update_task(conn, task_id, **kwargs):
+        return None
+
+    monkeypatch.setattr(svc, "_update_task", _update_task)
+
+    async def _load_features(conn, feature_codes, etf_pool, data_start, data_end):
+        return _features_frame(60, 3)
+
+    async def _load_labels(conn, etf_pool, N, X, Y, data_start, data_end):
+        return _labels_frame(
+            60, 3, lambda i, c: 1 if (i + c) % 12 == 0 else (2 if (i + c) % 2 else 0)
+        )
+
+    monkeypatch.setattr(svc, "load_features", _load_features)
+    monkeypatch.setattr(svc, "load_labels", _load_labels)
+
+    import lightgbm as lgb
+
+    monkeypatch.setattr(lgb, "LGBMClassifier", _BoundModel)
+
+    return _run(
+        svc.run(
+            feature_codes=["f0", "f1"],
+            etf_pool=["510050.SH", "510051.SH", "510052.SH"],
+            data_start=date(2026, 9, 1),
+            data_end=date(2026, 12, 31),
+            train_end=date(2026, 9, 20),
+            val_end=date(2026, 11, 10),
+            task_id="task-lock-timeout",
+        )
+    )
+
+
+def _raise_lock_timeout(path, meta=None):
+    raise ts_mod.model_registry.RegistryLockTimeout(
+        "等待模型注册表写锁超时（10.00s）: x.lock"
+    )
+
+
+def test_lock_timeout_logs_warning_with_record_hint(monkeypatch, tmp_path, caplog):
+    """AC-5：撞锁 → WARNING，文案点明原因并给出可复制的补登记命令。"""
+    import logging
+
+    caplog.set_level(logging.WARNING)
+    summary = _run_training_with_registry(monkeypatch, tmp_path, _raise_lock_timeout)
+
+    text = caplog.text
+    assert "模型登记跳过" in text
+    # 级别也要钉住：撞锁是可自愈的时序问题，必须 WARNING 而不是 ERROR（否则日终日志
+    # 会出现需要人工介入的假告警）。
+    assert [
+        r for r in caplog.records if r.levelno == logging.WARNING and "模型登记跳过" in r.getMessage()
+    ], "撞锁必须记 WARNING"
+    assert "另一进程正在写入" in text
+    assert "--record" in text, "提示里必须给出可执行的补救命令"
+    assert str(Path(summary["model_path"])) in text, (
+        "补救命令必须带工件路径——否则运维照抄只会报「工件不存在」"
+    )
+    assert "模型登记失败" not in text, "撞锁不是失败：不能同时出现 ERROR 分支的文案"
+    assert summary["n_train"] > 0
+
+
+def test_lock_timeout_keeps_artifact_and_summary(monkeypatch, tmp_path):
+    """AC-6：撞锁不改变训练结果——summary 正常返回、工件已落盘。"""
+    summary = _run_training_with_registry(monkeypatch, tmp_path, _raise_lock_timeout)
+
+    model_path = Path(summary["model_path"])
+    assert model_path.exists(), "工件必须已落盘（登记失败不能连带丢工件）"
+    assert summary["n_train"] == _FIT_ROWS["n_train"]
+
+
+def test_other_registry_error_still_logs_error(monkeypatch, tmp_path, caplog):
+    """AC-7：非锁异常仍走原 ERROR 分支（级别与文案都不能被新分支改掉）。"""
+    import logging
+
+    caplog.set_level(logging.WARNING)
+
+    def _boom(path, meta=None):
+        raise RuntimeError("disk full")
+
+    summary = _run_training_with_registry(monkeypatch, tmp_path, _boom)
+
+    text = caplog.text
+    assert "模型登记失败（工件已落盘，需手工 record）" in text
+    assert "另一进程写入" not in text
+    assert [r for r in caplog.records if r.levelno == logging.ERROR], "非锁异常必须仍是 ERROR"
+    assert summary["n_train"] > 0

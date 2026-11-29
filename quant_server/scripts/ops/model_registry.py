@@ -57,7 +57,7 @@ def _fmt(entry: dict, approved: str) -> str:
     )
 
 
-def main() -> int:
+def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="模型工件注册表（登记/审批/回滚）")
     ap.add_argument("--list", action="store_true", help="列出全部登记工件（* = 当前 approved）")
     ap.add_argument("--show", action="store_true", help="显示注册表原始内容")
@@ -66,8 +66,24 @@ def main() -> int:
     ap.add_argument("--rollback", action="store_true", help="回滚到上一个 approved")
     ap.add_argument("--target", metavar="ID", help="回滚到指定 id（配合 --rollback）")
     ap.add_argument("--actor", default="operator", help="操作人（写入 history）")
-    args = ap.parse_args()
+    return ap
 
+
+def _lock_timeout_hint(exc: Exception) -> str:
+    """把 `RegistryLockTimeout` 翻成运维能照着做的一行提示（T4-6.4）。
+
+    此前该异常直接冒泡到 `__main__`：运维看到的是一段回溯 + 退出码 1，
+    与「参数写错」「文件不存在」不可区分，而真正有用的信息只有一条——
+    **另一进程正在写注册表，等一下再试**。
+    """
+    return (
+        f"注册表被另一进程占用（{exc}）\n"
+        f"稍后重试；若持续存在请检查 {reg.lock_path()} 是否残留"
+        f"（陈旧锁会在 {reg.STALE_LOCK_SECONDS:.0f}s 后自动回收）"
+    )
+
+
+def _command(args: argparse.Namespace) -> int:
     path = reg.registry_path()
     if args.record:
         entry = reg.record(Path(args.record))
@@ -94,6 +110,17 @@ def main() -> int:
     if data.get("history"):
         print(f"历史：{len(data['history'])} 条（最近：{data['history'][-1]}）")
     return 0
+
+
+def main() -> int:
+    args = _build_parser().parse_args()
+    try:
+        return _command(args)
+    except reg.RegistryLockTimeout as exc:
+        # 退出码 2：与 argparse 的"用法错误"同值，但文案已说明是"现在不能执行"，
+        # 与其它失败（1）区分开，便于脚本据此重试（T4-6.4）。
+        print(_lock_timeout_hint(exc), file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
