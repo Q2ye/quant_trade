@@ -24,6 +24,10 @@ from modules.strategy.models import TradingSignal
 from modules.strategy.strategies.base.base_strategy import BaseStrategy
 from modules.strategy.services import model_registry
 from modules.strategy.services.label_contract import positive_probability
+from modules.strategy.services.model_load_audit import (
+    build_explicit_load_audit,
+    write_load_audit,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -185,6 +189,8 @@ class LightGBMBottomStrategy(BaseStrategy):
         etf_pool = self.parameters.get("etf_pool") or []
         self._universe = list(etf_pool)
         logger.info("[%s] universe=%d ETFs", self.name, len(self._universe))
+        # T4-6.2：显式路径加载的审计意图（本方法是同步的，落库推迟到 load_live_state）
+        self._pending_load_audit = None
         model_path = self.parameters.get("model_path", "")
         if model_path:
             # 运维逃生舱：绕过注册表直接指定文件。刻意保留，但必须留痕（T4-6 提示项）
@@ -193,6 +199,12 @@ class LightGBMBottomStrategy(BaseStrategy):
                 self.name,
                 model_path,
             )
+            try:
+                self._pending_load_audit = build_explicit_load_audit(
+                    self.name, model_path
+                )
+            except Exception as e:  # 审计载荷构造失败不应阻断策略初始化
+                logger.warning("[%s] 审计载荷构造失败: %s", self.name, e)
         if not model_path:
             requested = str(self.parameters.get("model_id", "") or "") or None
             # T4-6.1：带上实例名，注册表可给本实例单独设审批指针（缺省回落全局）
@@ -766,6 +778,8 @@ class LightGBMBottomStrategy(BaseStrategy):
     async def load_live_state(self, db, strategy_id=None, **kwargs):
         """覆写：注入实盘状态后，恢复 pending_confirm 候选 + 重建持仓状态（重启不丢）。"""
         await super().load_live_state(db, strategy_id=strategy_id, **kwargs)
+        # T4-6.2：`on_init` 只记了审计意图（同步方法里写不了库），真正的异步钩子在这里
+        await self._flush_load_audit(db)
         try:
             await self._restore_candidates_from_db()
         except Exception as e:
@@ -777,6 +791,21 @@ class LightGBMBottomStrategy(BaseStrategy):
             await self._rebuild_confirmed_active()
         except Exception as e:
             logger.warning(f"[{self.name}] 已确认占用重建失败: {e}")
+
+    async def _flush_load_audit(self, db) -> None:
+        """把 `on_init` 记下的「显式 model_path」审计意图落库（一次性，落完即清）。
+
+        `write_load_audit` 自身 fail-open（异常只 WARNING），故这里不需要额外兜底；
+        `finally` 清空意图是为了保证**每次启动最多一条**，而不是每次调用都插一条
+        ——落库失败也清空、不重试（同一 session 已被失败语句毒化，重试只会再炸）。
+        """
+        payload = getattr(self, "_pending_load_audit", None)
+        if not payload:
+            return
+        try:
+            await write_load_audit(db, payload)
+        finally:
+            self._pending_load_audit = None
 
     async def _rebuild_confirmed_active(self, db=None) -> None:
         """从 signals 表重建「已确认转正且未卖出」的活跃占用集合。
