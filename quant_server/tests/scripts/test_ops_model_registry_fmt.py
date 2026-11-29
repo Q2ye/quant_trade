@@ -7,7 +7,10 @@
 
 import importlib.util
 import json
+import sys
 from pathlib import Path
+
+import pytest
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "ops" / "model_registry.py"
 REAL_REGISTRY = Path(__file__).resolve().parents[2] / "storage" / "models" / "model_registry.json"
@@ -130,3 +133,52 @@ def test_real_registry_approved_mark_still_works():
     line = M._fmt(_entry(id="sha256:x"), "sha256:x")
     assert line.startswith("* sha256:x  ")
     assert "best_iteration=-" in line
+
+
+# --------------------------------------------------- 坏档：退出码与下一步（T4-6.4.4）
+@pytest.fixture()
+def corrupt_registry(tmp_path, monkeypatch):
+    """把 CLI 指向临时目录里的一份坏档（不碰真实注册表）。"""
+    path = tmp_path / "model_registry.json"
+    path.write_text('{"version": 1, "approved": "sha256:de', encoding="utf-8")
+    monkeypatch.setattr(M.reg, "registry_path", lambda base=None: path)
+    return path
+
+
+def test_cli_approve_on_corrupt_exits_2_with_quarantine_hint(
+    corrupt_registry, monkeypatch, capsys
+):
+    """AC-8：坏档时 `--approve` 不许静默清表 —— exit 2 + 明确下一步命令。"""
+    monkeypatch.setattr(sys, "argv", ["model_registry.py", "--approve", "sha256:x"])
+
+    code = M.main()
+
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "--quarantine" in err
+    assert "覆盖" in err  # 说明「为什么不能继续写」
+    assert corrupt_registry.read_text(encoding="utf-8").endswith('"sha256:de')
+
+
+def test_cli_quarantine_on_corrupt_exits_0(corrupt_registry, monkeypatch, capsys):
+    """AC-8：`--quarantine` 打印备份路径并以 0 退出。"""
+    monkeypatch.setattr(sys, "argv", ["model_registry.py", "--quarantine"])
+
+    code = M.main()
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "已隔离到" in out
+    assert not corrupt_registry.exists()
+    assert len(list(corrupt_registry.parent.glob("model_registry.json.corrupt-*"))) == 1
+
+
+def test_cli_list_on_corrupt_still_exits_0(corrupt_registry, monkeypatch, capsys):
+    """AC-9：只读路径 `--list` 仍容忍坏档（0 条目、exit 0）。"""
+    monkeypatch.setattr(sys, "argv", ["model_registry.py", "--list"])
+
+    code = M.main()
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "工件数：0" in out

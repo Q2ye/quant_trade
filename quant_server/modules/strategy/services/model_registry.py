@@ -51,10 +51,28 @@ PERMISSION_RETRY_SECONDS = 1.0
 # （真·只读目录 / 永久占用不会被静默吞掉，也不会伪装成别的异常类型）。
 REPLACE_RETRY_SECONDS = 1.0
 REPLACE_POLL_SECONDS = 0.02
+# T4-6.4.4：坏档隔离的后缀。`quarantine()` 只做重命名（`.corrupt-<ts>`），不删除、不改内容。
+CORRUPT_SUFFIX = ".corrupt-"
 
 
 class RegistryLockTimeout(RuntimeError):
     """拿不到注册表写锁（另一写者超时未释放，且锁未到陈旧阈值）。"""
+
+
+class RegistryCorrupt(RuntimeError):
+    """注册表文件存在但读不出来 —— **写入方必须拒绝覆盖**。
+
+    为什么单独一个异常（T4-6.4.4）：`load()` 在坏档时返回空结构是为了只读方（审计/CLI
+    `--list`）不崩，但 `record`/`approve`/`rollback` 是「读全表 → 改 → 整表覆盖写」，
+    沿用空结构会把原有 `entries`/`history`/`approved` 一次性抹掉（探针实测 2 条旧条目
+    全丢，日志只有一行 WARNING）。写入方改用 `load_for_write()` 后，坏档一律抛本异常，
+    由人决定是隔离重建还是先抢救。
+    """
+
+    def __init__(self, path: Path | str, reason: str) -> None:
+        self.path = Path(path)
+        self.reason = reason
+        super().__init__(f"模型注册表不可用（{self.path}）: {reason}")
 
 
 def model_dir() -> Path:
@@ -342,23 +360,96 @@ def _effective_approved(
     return data.get("approved"), "global"
 
 
-def load(base: Optional[Path] = None) -> Dict[str, Any]:
-    """读注册表；不存在或损坏时返回空结构（不抛，加载方自行决定策略）。"""
-    path = registry_path(base)
+def _read_registry(path: Path) -> Dict[str, Any]:
+    """唯一读入口：文件不存在 → 空结构；存在但读不出/结构非法 → 抛 `RegistryCorrupt`。
+
+    「结构非法」包括字段类型脏（`history` 非 list、`approved` 非 str/None、条目非对象）：
+    这类档虽能解析，但 `rollback`/`approve` 会在 `.get()`/`.append()` 上抛
+    `AttributeError`/`TypeError`（T4-6.4.4 评审 S5 实测），因此同样按坏档处理。
+    """
     if not path.exists():
         return _empty()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        logger.warning("模型注册表不可读（%s）: %s", path, exc)
-        return _empty()
-    if not isinstance(data, dict) or not isinstance(data.get("entries"), dict):
-        logger.warning("模型注册表结构非法（%s），按空表处理", path)
-        return _empty()
+        raise RegistryCorrupt(path, f"{type(exc).__name__}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RegistryCorrupt(path, f"顶层不是对象（实际 {type(data).__name__}）")
+    if not isinstance(data.get("entries"), dict):
+        raise RegistryCorrupt(
+            path, f"entries 不是对象（实际 {type(data.get('entries')).__name__}）"
+        )
+    bad_entry = next(
+        (k for k, v in data["entries"].items() if not isinstance(v, dict)), None
+    )
+    if bad_entry is not None:
+        raise RegistryCorrupt(path, f"条目 {bad_entry!r} 不是对象")
+    if "history" in data and not isinstance(data["history"], list):
+        raise RegistryCorrupt(
+            path, f"history 不是数组（实际 {type(data['history']).__name__}）"
+        )
+    if "approved" in data and not isinstance(data["approved"], (str, type(None))):
+        raise RegistryCorrupt(
+            path, f"approved 不是字符串（实际 {type(data['approved']).__name__}）"
+        )
     out = _empty()
     out.update({k: data[k] for k in ("approved", "entries", "history") if k in data})
     out["per_strategy"] = _sanitize_per_strategy(data.get("per_strategy"))
     return out
+
+
+def load(base: Optional[Path] = None) -> Dict[str, Any]:
+    """读注册表（**只读容忍**）：不存在或损坏时返回空结构，不抛。
+
+    只给只读方用（`resolve`/`get`/审计/CLI `--list`）。**写入方必须用 `load_for_write()`**——
+    否则坏档会被当成空表，下一条写入就把整张表覆盖掉（T4-6.4.4）。
+    """
+    path = registry_path(base)
+    try:
+        return _read_registry(path)
+    except RegistryCorrupt as exc:
+        logger.warning("%s（只读方按空表处理；写入方会拒绝覆盖）", exc)
+        return _empty()
+
+
+def load_for_write(base: Optional[Path] = None) -> Dict[str, Any]:
+    """读注册表（**fail-closed**）：坏档抛 `RegistryCorrupt`，绝不返回空表让写者覆盖。
+
+    只给「读全表 → 改 → 整表覆盖写」的三个入口（`record`/`approve`/`rollback`）用。
+    """
+    return _read_registry(registry_path(base))
+
+
+def quarantine(
+    base: Optional[Path] = None, *, now: Optional[datetime] = None
+) -> Path:
+    """把读不出来的注册表改名隔离（`model_registry.json.corrupt-<ts>`）并返回新路径。
+
+    只重命名、不删除、不改内容：坏档可能含可抢救的 `history`，是否需要抢救由人判断。
+    目标已存在则报错（不覆盖），源文件不存在也报错（避免误建空备份）。
+    """
+    path = registry_path(base)
+    if not path.exists():
+        raise RegistryCorrupt(path, "注册表不存在，无需隔离")
+    stamp = (now or datetime.now()).strftime("%Y%m%d-%H%M%S")
+    target = path.with_name(f"{path.name}{CORRUPT_SUFFIX}{stamp}")
+    if target.exists():
+        raise RegistryCorrupt(path, f"隔离目标已存在（不覆盖）: {target}")
+    try:
+        _read_registry(path)
+    except RegistryCorrupt:
+        pass
+    else:
+        logger.warning(
+            "注意：%s 当前可正常解析，仍按调用方要求隔离（若属误操作，把备份改回原名即可）",
+            path,
+        )
+    try:
+        os.replace(path, target)
+    except OSError as exc:
+        raise RegistryCorrupt(path, f"隔离重命名失败（目标 {target}）: {exc}") from exc
+    logger.warning("模型注册表已隔离到 %s（原路径已空出，可重新 record/approve）", target)
+    return target
 
 
 def _replace_with_retry(tmp: Path, path: Path) -> None:
@@ -416,7 +507,7 @@ def record(
     path = Path(path)
     aid = artifact_id(path)
     with registry_lock(base, timeout):
-        data = load(base)
+        data = load_for_write(base)  # 坏档 fail-closed，不拿空表覆盖旧历史
         entries = data["entries"]
         prev = entries.get(aid, {})
         entry = {
@@ -506,7 +597,7 @@ def approve(
     以便 `rollback(strategy_id=...)` 只在同一作用域里反向扫描。
     """
     with registry_lock(base, timeout):
-        data = load(base)
+        data = load_for_write(base)  # 坏档 fail-closed
         if aid not in data["entries"]:
             raise KeyError(f"未登记的工件 id: {aid}")
         if strategy_id:
@@ -551,7 +642,7 @@ def rollback(
     两个作用域互不干扰（AC-8）。
     """
     with registry_lock(base, timeout):
-        data = load(base)
+        data = load_for_write(base)  # 坏档 fail-closed
         history: List[Dict[str, Any]] = list(data.get("history") or [])
         if strategy_id:
             old = (data.get("per_strategy") or {}).get(strategy_id)

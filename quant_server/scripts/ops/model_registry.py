@@ -65,6 +65,11 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--approve", metavar="ID", help="审批某个 id 为线上版本")
     ap.add_argument("--rollback", action="store_true", help="回滚到上一个 approved")
     ap.add_argument("--target", metavar="ID", help="回滚到指定 id（配合 --rollback）")
+    ap.add_argument(
+        "--quarantine",
+        action="store_true",
+        help="把读不出来的注册表改名隔离（.corrupt-<时间戳>），之后可重新 record/approve",
+    )
     ap.add_argument("--actor", default="operator", help="操作人（写入 history）")
     ap.add_argument(
         "--strategy",
@@ -88,8 +93,25 @@ def _lock_timeout_hint(exc: Exception) -> str:
     )
 
 
+def _corrupt_hint(exc: Exception) -> str:
+    """把 `RegistryCorrupt` 翻成「发生了什么 / 为什么不能写 / 下一步敲什么」（T4-6.4.4）。"""
+    return (
+        f"{exc}\n"
+        f"写入已拒绝：注册表存在但读不出来，此时继续写会把 entries/history/approved 整表覆盖掉。\n"
+        f"下一步：先备份坏档再重建 ——\n"
+        f"  python quant_server/scripts/ops/model_registry.py --quarantine\n"
+        f"（只改名保留为 {reg.REGISTRY_NAME}{reg.CORRUPT_SUFFIX}<时间戳>，不删除、不改内容；"
+        f"如需抢救 history 请先人工查看该文件）"
+    )
+
+
 def _command(args: argparse.Namespace) -> int:
     path = reg.registry_path()
+    if args.quarantine:
+        target = reg.quarantine()
+        print(f"已隔离到：{target}")
+        print("原路径已空出；可重新 --record 登记，或把备份文件人工改回后排查损坏原因。")
+        return 0
     if args.record:
         entry = reg.record(Path(args.record))
         print(f"已登记 {entry['id']} → {entry['file']}（未审批，加载前需 --approve）")
@@ -143,6 +165,10 @@ def main() -> int:
         # 退出码 2：与 argparse 的"用法错误"同值，但文案已说明是"现在不能执行"，
         # 与其它失败（1）区分开，便于脚本据此重试（T4-6.4）。
         print(_lock_timeout_hint(exc), file=sys.stderr)
+        return 2
+    except reg.RegistryCorrupt as exc:
+        # T4-6.4.4：坏档时写入被拒（不再静默清表），退出码 2 + 可执行提示。
+        print(_corrupt_hint(exc), file=sys.stderr)
         return 2
 
 

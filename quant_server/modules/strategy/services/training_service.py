@@ -254,6 +254,22 @@ def _clean_best_iteration(value: Any) -> Optional[int]:
 	return ivalue
 
 
+def log_registry_corrupt(exc: Exception, model_path: Any) -> str:
+    """注册表损坏时打一条 ERROR，内含两步人工命令，返回该提示文案（T4-6.4.4）。
+
+    抽成函数是为了**可被用例断言**（AC-11 要求日志给出 `--quarantine` 与 `--record`
+    两条命令）。此前文案内联在 `logger.error(...)` 里，改文案不会让任何测试变红
+    （T4-6.4.4 评审变异 E 存活）；现在 handler 体只是一次调用，文案有 `caplog` 锁。
+    """
+    hint = (
+        "注册表损坏——工件已落盘，先隔离坏档再补登记：\n"
+        "  python quant_server/scripts/ops/model_registry.py --quarantine\n"
+        f"  python quant_server/scripts/ops/model_registry.py --record {model_path}"
+    )
+    logger.error("模型登记被拒绝：%s——%s", exc, hint)
+    return hint
+
+
 def _best_iteration_of(model: Any) -> Optional[int]:
 	"""读取模型实际训练的树数（T4-5.1.2）。
 
@@ -840,6 +856,10 @@ class TrainingService:
                     _lock_exc,
                     model_path,
                 )
+            except model_registry.RegistryCorrupt as _corrupt_exc:
+                # T4-6.4.4：注册表存在但读不出来 → 写入被拒（否则整表覆盖丢 history）。
+                # 这是**数据问题**不是时序问题，必须让人看到下一步命令，故用 ERROR。
+                log_registry_corrupt(_corrupt_exc, model_path)
             except Exception as _reg_exc:  # 登记失败不应丢掉已落盘的工件
                 logger.error("模型登记失败（工件已落盘，需手工 record）: %s", _reg_exc)
             if progress_callback:
