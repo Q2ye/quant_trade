@@ -473,6 +473,34 @@ def _checked_retry_seconds(value: Any) -> float:
     return seconds
 
 
+def _lock_wait_limit(
+    timeout: Optional[float], retry_seconds: Optional[float]
+) -> Optional[float]:
+    """本次写操作该等多久才拿锁（`registry_lock` 的 `timeout` 实参）。
+
+    「替换预算」就是「我持锁的最长时间」：默认等锁只给 `DEFAULT_LOCK_TIMEOUT` 时，
+    前面若排了几个**替换失败**的写者（各占一个预算），后来者会在等到锁之前先撞
+    `RegistryLockTimeout`——与「失败抛原始 PermissionError」的契约不一致，也会把
+    「读者占用目标文件」误报成「锁坏了」（T4-6.4.6 ①）。
+
+    因此 `timeout is None` 时把等锁上限抬到 `DEFAULT_LOCK_TIMEOUT + budget`：至少能
+    容纳一个完整预算长度的持锁。**显式 `timeout` 原样返回**——调用方对自己的等待时间
+    负责，CLI 的 `max(DEFAULT_LOCK_TIMEOUT, 预算 + 1)` 公式（T4-6.4.5 AC-8）依赖这一点。
+
+    预算**先校验再分支**：显式 `timeout` 也会走到这里，若把校验放在 `timeout is None`
+    之后，非法预算就要等拿到锁、进 `save()` 才报错——注册表损坏或锁被占时，调用方先
+    看到的是 `RegistryCorrupt`/`RegistryLockTimeout`，而不是约定的 `ValueError`。
+    """
+    budget = (
+        REPLACE_RETRY_SECONDS
+        if retry_seconds is None
+        else _checked_retry_seconds(retry_seconds)
+    )
+    if timeout is not None:
+        return timeout
+    return DEFAULT_LOCK_TIMEOUT + budget
+
+
 def _replace_with_retry(
     tmp: Path, path: Path, *, retry_seconds: Optional[float] = None
 ) -> None:
@@ -484,6 +512,12 @@ def _replace_with_retry(
     预算耗尽则抛**原始**异常并打一条 ERROR（临时文件保留，便于人工改名恢复）。
     只重试 PermissionError：`FileNotFoundError` 之类是真错，不该被拖成 1s 才报。
 
+    时钟一律用 `time.monotonic()`（T4-6.4.6 ②）：预算是「总耗时上限」，用墙钟会被 NTP
+    校时 / 休眠唤醒 / 手改系统时间扭曲——往回跳会让预算提前判耗尽（明明还有时间却放弃），
+    往前跳会让写者按住写锁远超预算（把并发写者推成 `RegistryLockTimeout`）。
+    与 `registry_lock` 内部同一个钟，替换预算这条链路上只有一套时间语义（锁文件 mtime 年龄
+    与锁 token 的 `time_ns()` 仍是文件/唯一性语义，不参与预算）。
+
     T4-6.4.5：预算可由调用方显式指定（`retry_seconds=None` = 模块常量 1.0s）。
     **库代码不许自己加长退避**——预算与「写者持锁时长」是同一个数，默认放大就会让
     并发写者先撞 `DEFAULT_LOCK_TIMEOUT`（详见 REQ 02 的 D1）。长预算只允许由交互式
@@ -494,7 +528,7 @@ def _replace_with_retry(
         if retry_seconds is None
         else _checked_retry_seconds(retry_seconds)
     )
-    started = time.time()
+    started = time.monotonic()
     deadline = started + budget
     attempts = 0
     while True:
@@ -503,8 +537,9 @@ def _replace_with_retry(
             os.replace(tmp, path)
             return
         except PermissionError as exc:
-            if time.time() >= deadline:
-                elapsed = time.time() - started
+            now = time.monotonic()
+            if now >= deadline:
+                elapsed = now - started
                 # 文案里的路径必须绝对（01 红线）：调用方可能传相对 base，
                 # resolve() 不要求文件存在，纯做路径规范化。
                 abs_tmp = tmp.resolve()
@@ -536,7 +571,19 @@ def save(
     *,
     retry_seconds: Optional[float] = None,
 ) -> Path:
-    """原子写注册表；`retry_seconds` 透传给 `_replace_with_retry`（None = 模块常量）。"""
+    """原子写注册表；`retry_seconds` 透传给 `_replace_with_retry`（None = 模块常量）。
+
+    失败契约（调用方据此判断盘面状态，不必读实现）：
+
+    - **成功**：目标注册表被整体替换为新内容（先写 `.json.tmp` 再 `os.replace`，读者
+      要么看到旧版、要么看到新版，不会看到半截）。
+    - **替换失败**（读者持句柄超预算）：目标文件**保持原样**（一个字节都不改）；临时文件
+      保留在原位（`_replace_with_retry` 打一条 ERROR 并给出它的绝对路径与恢复动作）；
+      抛出的是最后一次 `os.replace` 的**原始 `PermissionError` 对象**，不是包装异常。
+    - **非法 `retry_seconds`**（负数 / `nan` / `inf` / 非数值）：在**写盘前**抛 `ValueError`，
+      目标与临时文件都不变——盘面不会留下一个没人认领的 `.json.tmp`。
+    - **其它 `OSError`**（临时文件写不进去 / 目录建不出来）：原样抛给调用方，目标不变。
+    """
     # 先校验再落盘：非法预算必须在写 tmp 之前失败，否则盘面会多出一个没人认领的 .json.tmp
     budget = None if retry_seconds is None else _checked_retry_seconds(retry_seconds)
     path = registry_path(base)
@@ -567,7 +614,7 @@ def record(
     """
     path = Path(path)
     aid = artifact_id(path)
-    with registry_lock(base, timeout):
+    with registry_lock(base, _lock_wait_limit(timeout, retry_seconds)):
         data = load_for_write(base)  # 坏档 fail-closed，不拿空表覆盖旧历史
         entries = data["entries"]
         prev = entries.get(aid, {})
@@ -658,7 +705,7 @@ def approve(
     全局 `approved` 与其他策略的指针都不动；history 条目会带 `"strategy"` 键，
     以便 `rollback(strategy_id=...)` 只在同一作用域里反向扫描。
     """
-    with registry_lock(base, timeout):
+    with registry_lock(base, _lock_wait_limit(timeout, retry_seconds)):
         data = load_for_write(base)  # 坏档 fail-closed
         if aid not in data["entries"]:
             raise KeyError(f"未登记的工件 id: {aid}")
@@ -704,7 +751,7 @@ def rollback(
     `strategy == strategy_id` 的记录；全局路径只认**没有** `strategy` 键的记录。
     两个作用域互不干扰（AC-8）。
     """
-    with registry_lock(base, timeout):
+    with registry_lock(base, _lock_wait_limit(timeout, retry_seconds)):
         data = load_for_write(base)  # 坏档 fail-closed
         history: List[Dict[str, Any]] = list(data.get("history") or [])
         if strategy_id:
