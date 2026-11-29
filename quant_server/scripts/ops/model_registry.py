@@ -66,6 +66,11 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--rollback", action="store_true", help="回滚到上一个 approved")
     ap.add_argument("--target", metavar="ID", help="回滚到指定 id（配合 --rollback）")
     ap.add_argument("--actor", default="operator", help="操作人（写入 history）")
+    ap.add_argument(
+        "--strategy",
+        metavar="NAME",
+        help="只作用于该策略实例的指针（配合 --approve/--rollback；--list 时按该策略标注 *）",
+    )
     return ap
 
 
@@ -90,23 +95,41 @@ def _command(args: argparse.Namespace) -> int:
         print(f"已登记 {entry['id']} → {entry['file']}（未审批，加载前需 --approve）")
         return 0
     if args.approve:
-        result = reg.approve(args.approve, actor=args.actor)
-        print(f"approved: {result['approved']}（上一个：{result['previous']}）")
+        result = reg.approve(
+            args.approve, actor=args.actor, strategy_id=args.strategy
+        )
+        scope = f"策略 {args.strategy} " if args.strategy else ""
+        prev = result["previous"] or "（无）"
+        print(f"{scope}approved: {result['approved']}（上一个：{prev}）")
         return 0
     if args.rollback:
-        result = reg.rollback(actor=args.actor, target=args.target)
-        print(f"rolled back: {result['approved']}（原：{result['previous']}）")
+        result = reg.rollback(
+            actor=args.actor, target=args.target, strategy_id=args.strategy
+        )
+        scope = f"策略 {args.strategy} " if args.strategy else ""
+        prev = result["previous"] or "（无）"
+        print(f"{scope}rolled back: {result['approved']}（原：{prev}）")
         return 0
     if args.show:
         print(path.read_text(encoding="utf-8") if path.exists() else "（注册表不存在）")
         return 0
 
     data = reg.load()
-    approved = data.get("approved") or ""
-    print(f"注册表：{path}")
-    print(f"工件数：{len(data['entries'])}   approved：{approved or '（无，策略将 fail-closed）'}")
+    approved, scope = reg._effective_approved(data, args.strategy)
+    approved = approved or ""
+    if args.strategy:
+        print(f"注册表：{path}")
+        print(f"生效指针（策略 {args.strategy}）：{approved or '（无）'}（来源：{scope}）")
+    else:
+        print(f"注册表：{path}")
+        print(f"工件数：{len(data['entries'])}   approved：{approved or '（无，策略将 fail-closed）'}")
     for entry in data["entries"].values():
         print(_fmt(entry, approved))
+    scoped_map = data.get("per_strategy") or {}
+    if scoped_map:
+        print(f"per_strategy 覆盖：{len(scoped_map)} 条")
+        for name, aid in sorted(scoped_map.items()):
+            print(f"  - {name} → {aid}")
     if data.get("history"):
         print(f"历史：{len(data['history'])} 条（最近：{data['history'][-1]}）")
     return 0

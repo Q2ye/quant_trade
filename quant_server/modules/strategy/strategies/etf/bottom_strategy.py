@@ -195,7 +195,10 @@ class LightGBMBottomStrategy(BaseStrategy):
             )
         if not model_path:
             requested = str(self.parameters.get("model_id", "") or "") or None
-            resolved, entry, reason = model_registry.resolve(requested)
+            # T4-6.1：带上实例名，注册表可给本实例单独设审批指针（缺省回落全局）
+            resolved, entry, reason = model_registry.resolve(
+                requested, strategy_id=self.name
+            )
             if resolved is not None:
                 model_path = str(resolved)
                 logger.info(

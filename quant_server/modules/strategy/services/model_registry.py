@@ -247,7 +247,38 @@ def artifact_id(path: Path | str) -> str:
 
 
 def _empty() -> Dict[str, Any]:
-    return {"version": REGISTRY_VERSION, "approved": None, "entries": {}, "history": []}
+    return {
+        "version": REGISTRY_VERSION,
+        "approved": None,
+        "per_strategy": {},
+        "entries": {},
+        "history": [],
+    }
+
+
+def _sanitize_per_strategy(raw: Any) -> Dict[str, str]:
+    """只收 str→str 的键值对；脏条目整条丢弃（注册表被手改坏时不让加载期炸）。"""
+    if not isinstance(raw, dict):
+        return {}
+    out: Dict[str, str] = {}
+    for key, value in raw.items():
+        if isinstance(key, str) and isinstance(value, str) and key and value:
+            out[key] = value
+    return out
+
+
+def _effective_approved(
+    data: Dict[str, Any], strategy_id: Optional[str] = None
+) -> Tuple[Optional[str], str]:
+    """生效指针 `(id, scope)`：策略指针优先，缺省回落到全局 `approved`。
+
+    `scope == "strategy"` 表示该策略有自己的覆盖，`"global"` 表示走到全局指针。
+    """
+    if strategy_id:
+        scoped = (data.get("per_strategy") or {}).get(strategy_id)
+        if scoped:
+            return scoped, "strategy"
+    return data.get("approved"), "global"
 
 
 def load(base: Optional[Path] = None) -> Dict[str, Any]:
@@ -265,6 +296,7 @@ def load(base: Optional[Path] = None) -> Dict[str, Any]:
         return _empty()
     out = _empty()
     out.update({k: data[k] for k in ("approved", "entries", "history") if k in data})
+    out["per_strategy"] = _sanitize_per_strategy(data.get("per_strategy"))
     return out
 
 
@@ -322,6 +354,7 @@ def resolve(
     requested_id: Optional[str] = None,
     base: Optional[Path] = None,
     allow_unapproved: bool = False,
+    strategy_id: Optional[str] = None,
 ) -> Tuple[Optional[Path], Optional[Dict[str, Any]], str]:
     """解析要加载的工件。返回 (path, entry, reason)。
 
@@ -331,6 +364,8 @@ def resolve(
       仅供本地调试；生产路径永远用默认值，否则审批可被 `model_id` 参数绕过）
     - 注册表不存在 → (None, None, "no-registry")；若同时指定了 id，则**不可回退**
       到 legacy 盘点（无法核验，直接报错）
+    - 传了 `strategy_id` → 生效指针先看 `per_strategy[strategy_id]`，没有才回落到
+      全局 `approved`（策略没配置覆盖时行为与不传完全一致）
     """
     data = load(base)
     path = registry_path(base)
@@ -342,9 +377,15 @@ def resolve(
                 f"注册表不存在，无法核验显式 model_id: {requested_id}",
             )
         return None, None, "no-registry"
-    approved = data.get("approved")
+    approved, _scope = _effective_approved(data, strategy_id)
     aid = requested_id or approved
     if not aid:
+        if strategy_id:
+            return (
+                None,
+                None,
+                f"未审批：注册表存在但策略 {strategy_id} 与全局都没有 approved 工件（先 approve）",
+            )
         return None, None, "未审批：注册表存在但没有 approved 工件（先 approve）"
     if requested_id and requested_id != approved and not allow_unapproved:
         return (
@@ -369,12 +410,30 @@ def approve(
     actor: str = "operator",
     base: Optional[Path] = None,
     timeout: Optional[float] = None,
+    strategy_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """把某个已登记工件设为线上审批版本（记入 history 以便回滚）。"""
+    """把某个已登记工件设为线上审批版本（记入 history 以便回滚）。
+
+    传 `strategy_id` 时只写该策略的覆盖指针（`per_strategy[strategy_id]`），
+    全局 `approved` 与其他策略的指针都不动；history 条目会带 `"strategy"` 键，
+    以便 `rollback(strategy_id=...)` 只在同一作用域里反向扫描。
+    """
     with registry_lock(base, timeout):
         data = load(base)
         if aid not in data["entries"]:
             raise KeyError(f"未登记的工件 id: {aid}")
+        if strategy_id:
+            scoped = data.setdefault("per_strategy", {})
+            old = scoped.get(strategy_id)
+            if old != aid:
+                # 与全局路径同规矩：首次审批也入 history（`from=None`）
+                data.setdefault("history", []).append(
+                    {"from": old, "to": aid, "actor": actor, "strategy": strategy_id,
+                     "at": datetime.now().isoformat(timespec="seconds")}
+                )
+            scoped[strategy_id] = aid
+            save(data, base)
+            return {"approved": aid, "previous": old, "strategy": strategy_id}
         old = data.get("approved")
         if old != aid:
             # 首次审批也入 history（`from=None`），否则"审批能被回滚"只在第二次之后才成立
@@ -392,34 +451,74 @@ def rollback(
     base: Optional[Path] = None,
     target: Optional[str] = None,
     timeout: Optional[float] = None,
+    strategy_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """回滚：回到"当前 approved 是由哪一次审批产生的"之前的状态。
 
     历史里既有审批也有回滚记录，若只取 `history[-1]["from"]`，连续回滚会在
     A→B→C 之后得到 B→C（回摆）。正确做法是**反向扫描最后一条非 rollback、
     且 `to` 等于当前 approved 的审批记录**，取它的 `from`。
+
+    传 `strategy_id` 时只回该策略的指针，且反向扫描只认 `history` 里
+    `strategy == strategy_id` 的记录；全局路径只认**没有** `strategy` 键的记录。
+    两个作用域互不干扰（AC-8）。
     """
     with registry_lock(base, timeout):
         data = load(base)
         history: List[Dict[str, Any]] = list(data.get("history") or [])
-        old = data.get("approved")
+        if strategy_id:
+            old = (data.get("per_strategy") or {}).get(strategy_id)
+        else:
+            old = data.get("approved")
+
+        def _same_scope(item: Dict[str, Any]) -> bool:
+            if strategy_id:
+                return item.get("strategy") == strategy_id
+            return item.get("strategy") in (None, "")
+
         if target is None:
             if not history:
                 raise KeyError("没有可回滚的历史记录")
+            matched = False
             for item in reversed(history):
-                if item.get("rollback"):
+                if item.get("rollback") or not _same_scope(item):
                     continue
                 if item.get("to") == old:
                     target = item.get("from")
+                    matched = True
                     break
-            if target is None:
-                raise KeyError("没有与当前 approved 对应的历史记录，无法推断回滚目标")
+            if not matched or (target is None and not strategy_id):
+                where = f"策略 {strategy_id} " if strategy_id else ""
+                raise KeyError(f"没有与当前 {where}approved 对应的历史记录，无法推断回滚目标")
+            if strategy_id and target is None:
+                # 回滚到「该策略首次审批之前」= 删掉覆盖键 → 该策略回落全局 approved。
+                # 全局路径保持原语义（无 approved 不可回滚），避免放宽审批面。
+                data.setdefault("per_strategy", {}).pop(strategy_id, None)
+                data.setdefault("history", []).append(
+                    {"from": old, "to": None, "actor": actor, "rollback": True,
+                     "strategy": strategy_id,
+                     "at": datetime.now().isoformat(timespec="seconds")}
+                )
+                save(data, base)
+                return {"approved": None, "previous": old, "strategy": strategy_id,
+                        "cleared": True}
         if target not in data["entries"]:
             raise KeyError(f"目标 id 未登记: {target}")
-        data["approved"] = target
-        data.setdefault("history", []).append(
-            {"from": old, "to": target, "actor": actor, "rollback": True,
-             "at": datetime.now().isoformat(timespec="seconds")}
-        )
+        record_entry: Dict[str, Any] = {
+            "from": old,
+            "to": target,
+            "actor": actor,
+            "rollback": True,
+            "at": datetime.now().isoformat(timespec="seconds"),
+        }
+        if strategy_id:
+            record_entry["strategy"] = strategy_id
+            data.setdefault("per_strategy", {})[strategy_id] = target
+        else:
+            data["approved"] = target
+        data.setdefault("history", []).append(record_entry)
         save(data, base)
-    return {"approved": target, "previous": old}
+    result: Dict[str, Any] = {"approved": target, "previous": old}
+    if strategy_id:
+        result["strategy"] = strategy_id
+    return result
