@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -301,3 +305,162 @@ def test_explicit_model_path_still_wins(reg_dir):
     strat = _strategy({"etf_pool": [], "model_path": str(explicit)})
     strat.on_init()
     assert strat.model is not None
+
+
+# --- T4-6.4.3：save() 的替换窗口（读者持句柄 → PermissionError）----------------
+
+
+def test_reader_handle_blocks_naive_replace(reg_dir):
+    """前提证明：读者持句柄时直接 os.replace 会被系统拒绝（窗口真实存在）。"""
+    if os.name != "nt":
+        pytest.skip("Windows 共享冲突语义；POSIX 上读者不阻止 rename")
+    reg.save(reg._empty())
+    path = reg.registry_path()
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text("{}", encoding="utf-8")
+    with open(path, "rb"):
+        try:
+            with pytest.raises(PermissionError):
+                os.replace(tmp, path)
+        finally:
+            tmp.unlink()
+
+
+def test_save_waits_for_reader_and_lands_content(reg_dir):
+    """读者短暂持句柄时 save() 重试到窗口关闭，内容最终是新值。"""
+    if os.name != "nt":
+        pytest.skip("Windows 共享冲突语义；POSIX 上读者不阻止 rename")
+    reg.save(reg._empty())
+    path = reg.registry_path()
+    handle = open(path, "rb")
+    timer = threading.Timer(0.15, handle.close)
+    timer.start()
+    started = time.time()
+    try:
+        payload = reg._empty()
+        payload["approved"] = "sha256:deadbeef"
+        reg.save(payload)
+    finally:
+        timer.join(timeout=5)
+        if not handle.closed:
+            handle.close()
+    assert time.time() - started >= 0.1  # 确实等了读者窗口，不是一次就过
+    assert json.loads(path.read_text(encoding="utf-8"))["approved"] == "sha256:deadbeef"
+
+
+def test_replace_retries_then_succeeds(reg_dir, monkeypatch):
+    """两次共享冲突后第三次成功：重试次数与落盘内容都要对。"""
+    reg.save(reg._empty())
+    path = reg.registry_path()
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def flaky(src, dst):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise PermissionError(13, "拒绝访问。", str(dst))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(reg.os, "replace", flaky)
+    payload = reg._empty()
+    payload["approved"] = "sha256:cafebabe"
+    reg.save(payload)
+    assert calls["n"] == 3
+    assert json.loads(path.read_text(encoding="utf-8"))["approved"] == "sha256:cafebabe"
+
+
+def test_persistent_replace_permission_error_raises_original(reg_dir, monkeypatch, caplog):
+    """一直占用：抛**同一个**原始异常对象（不包装）、预算内放弃、旧内容不变、tmp 保留且是新内容。
+
+    M1：断言 `ei.value is sentinel`——包装成新 PermissionError("masked") 会让本用例失败；
+    对象同一即意味着 `winerror` / traceback 等原生属性原样传给了调用方。
+    M2：断言 tmp 仍在盘上且内容就是本次 payload——失败后唯一的人工恢复路径，不能被删。
+    """
+    reg.save(reg._empty())
+    path = reg.registry_path()
+    tmp = path.with_suffix(".json.tmp")
+    before = path.read_text(encoding="utf-8")
+    calls = {"n": 0}
+    sentinel = PermissionError(13, "拒绝访问。", str(path))
+
+    def always_locked(src, dst):
+        calls["n"] += 1
+        assert Path(src) == tmp and Path(dst) == path  # 只拦注册表替换，别拦到别处
+        raise sentinel
+
+    monkeypatch.setattr(reg.os, "replace", always_locked)
+    monkeypatch.setattr(reg, "REPLACE_RETRY_SECONDS", 0.2)
+    payload = reg._empty()
+    payload["approved"] = "sha256:newpayload"
+    started = time.time()
+    with caplog.at_level(logging.WARNING, logger=reg.__name__):
+        with pytest.raises(PermissionError) as ei:
+            reg.save(payload)
+    elapsed = time.time() - started
+    assert ei.value is sentinel  # M1：不包装、不新建
+    assert str(ei.value.filename) == str(path)  # 目标路径也在原生异常上，未被改写
+    assert calls["n"] > 1
+    assert 0.15 <= elapsed < 1.0  # 预算 0.2s；若把常量写死成 1.0 会拖到 1s 以上
+    assert path.read_text(encoding="utf-8") == before  # 旧内容完好
+    assert tmp.exists()  # M2：临时文件保留，可手工改名恢复
+    assert json.loads(tmp.read_text(encoding="utf-8"))["approved"] == "sha256:newpayload"
+    warnings = [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING and "注册表替换被占用" in r.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert str(tmp) in warnings[0].getMessage()
+
+
+def test_uncontended_save_replaces_once(reg_dir, monkeypatch):
+    """S1：没有撞车时不许付出重试成本——os.replace 只调用一次，且不引入固定延迟。"""
+    reg.save(reg._empty())
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def counting(src, dst):
+        calls["n"] += 1
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(reg.os, "replace", counting)
+    started = time.time()
+    payload = reg._empty()
+    payload["approved"] = "sha256:once"
+    reg.save(payload)
+    elapsed = time.time() - started
+    assert calls["n"] == 1
+    assert elapsed < 0.1  # 每次替换前预睡 150ms 会被这里抓住
+    assert reg.registry_path().exists()
+
+
+def test_replace_retry_budget_is_module_constant(reg_dir, monkeypatch):
+    """预算取自模块常量：patch 成 0 就只尝试一次。"""
+    reg.save(reg._empty())
+    calls = {"n": 0}
+
+    def always_locked(src, dst):
+        calls["n"] += 1
+        raise PermissionError(13, "拒绝访问。", str(dst))
+
+    monkeypatch.setattr(reg.os, "replace", always_locked)
+    monkeypatch.setattr(reg, "REPLACE_RETRY_SECONDS", 0.0)
+    with pytest.raises(PermissionError):
+        reg.save(reg._empty())
+    assert calls["n"] == 1
+
+
+def test_replace_does_not_retry_other_os_errors(reg_dir, monkeypatch):
+    """非权限类错误（如临时文件被删）不该被拖成 1s：立即抛、只 1 次。"""
+    reg.save(reg._empty())
+    calls = {"n": 0}
+
+    def missing(src, dst):
+        calls["n"] += 1
+        raise FileNotFoundError(2, "系统找不到指定的文件。", str(src))
+
+    monkeypatch.setattr(reg.os, "replace", missing)
+    started = time.time()
+    with pytest.raises(FileNotFoundError):
+        reg.save(reg._empty())
+    assert calls["n"] == 1
+    assert time.time() - started < 0.5

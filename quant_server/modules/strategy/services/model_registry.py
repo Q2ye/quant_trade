@@ -44,6 +44,13 @@ LOCK_POLL_SECONDS = 0.01
 # Windows delete-pending 抢锁失败的容忍预算：窗口在毫秒级，给 1s 足够；
 # 超时仍失败则视为真没权限（只读目录 / ACL），抛出原始 PermissionError。
 PERMISSION_RETRY_SECONDS = 1.0
+# T4-6.4.3：`os.replace` 覆盖注册表时，若读者（`load`/`resolve`/外部工具/杀软）正持有
+# 该文件句柄，Windows 会以「共享冲突」（WinError 5 → PermissionError）拒绝替换——
+# 与 delete-pending 抢锁是同一类窗口问题，只是发生在**替换目标**而不是创建锁。
+# 读窗口通常在毫秒级，给 1s 预算重试；耗尽仍失败则抛**原始** PermissionError
+# （真·只读目录 / 永久占用不会被静默吞掉，也不会伪装成别的异常类型）。
+REPLACE_RETRY_SECONDS = 1.0
+REPLACE_POLL_SECONDS = 0.02
 
 
 class RegistryLockTimeout(RuntimeError):
@@ -354,6 +361,32 @@ def load(base: Optional[Path] = None) -> Dict[str, Any]:
     return out
 
 
+def _replace_with_retry(tmp: Path, path: Path) -> None:
+    """`os.replace(tmp, path)`，对读者持句柄导致的 PermissionError 在预算内重试。
+
+    为什么需要（T4-6.4.3）：Windows 上替换目标被任何进程以「不带 delete 共享」
+    的方式打开时，`MoveFileEx(REPLACE_EXISTING)` 报 WinError 5（→PermissionError）。
+    读者读注册表只要几毫秒（JSON 只有 KB 级），因此重试即可越过窗口；
+    预算耗尽则抛**原始**异常并打一条 WARNING（临时文件保留，便于人工改名恢复）。
+    只重试 PermissionError：`FileNotFoundError` 之类是真错，不该被拖成 1s 才报。
+    """
+    deadline = time.time() + REPLACE_RETRY_SECONDS
+    while True:
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError as exc:
+            if time.time() >= deadline:
+                logger.warning(
+                    "注册表替换被占用，已放弃（临时文件保留在 %s，可手工改名恢复；目标 %s）: %s",
+                    tmp,
+                    path,
+                    exc,
+                )
+                raise
+            time.sleep(REPLACE_POLL_SECONDS)
+
+
 def save(data: Dict[str, Any], base: Optional[Path] = None) -> Path:
     path = registry_path(base)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -362,7 +395,7 @@ def save(data: Dict[str, Any], base: Optional[Path] = None) -> Path:
         json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
-    os.replace(tmp, path)
+    _replace_with_retry(tmp, path)
     return path
 
 
