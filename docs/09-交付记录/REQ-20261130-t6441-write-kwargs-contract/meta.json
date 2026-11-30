@@ -5,8 +5,16 @@
   "status": "DONE",
   "created": "2026-11-30",
   "updated": "2026-11-30",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "f436e5e40a50a07518859972f9646fa3b48d040f"
+  ],
+  "scope": [
+    "quant_server/scripts/ops/model_registry.py",
+    "quant_server/tests/scripts/test_ops_model_registry_write_kwargs.py",
+    "docs/review/18-二期可执行任务清单-2026-11.md",
+    "docs/09-交付记录/INDEX.md",
+    "docs/09-交付记录/REQ-20261130-t6441-write-kwargs-contract"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-30 22:46",
