@@ -329,8 +329,36 @@ def _is_write_op(args: argparse.Namespace) -> bool:
     return any(getattr(args, name, None) for name in _WRITE_ATTRS)
 
 
+def _missing_dest_message(args: argparse.Namespace) -> str | None:
+    """解析结果里缺少「开关键」时的拒绝执行文案（T4-6.4.19）。
+
+    为什么要在 `main()` 里判：`_write_kwargs` / `_usage_conflict` 都用
+    `getattr(args, WAIT_REPLACE_DEST, None)` 取值，键不存在时与「没给开关」
+    **完全无法区分** —— 于是「放宽替换预算」被静默丢掉，命令照常 exit 0。
+    T4-6.4.10 的 AST 用例只在测试期挡 dest 漂移；这里补运行期这一层。
+
+    正常路径不会命中：`argparse` 依 `dest=WAIT_REPLACE_DEST` 必定写入该键
+    （`default=None` 也写），所以「不传 `--wait-replace`」仍是键存在、值为 None。
+    命中的只可能是「`dest=` 与常量不一致」或「手工拼了残缺 Namespace」。
+    """
+    if hasattr(args, WAIT_REPLACE_DEST):
+        return None
+    return (
+        f"内部错误：解析结果缺少 {WAIT_REPLACE_DEST} 键"
+        f"（--wait-replace 的 dest 与常量 WAIT_REPLACE_DEST 不一致）。"
+        "拒绝执行：宁可报错，也不能把「放宽替换预算」静默丢掉。"
+        "修法：让 add_argument(..., dest=WAIT_REPLACE_DEST) 与常量同名。"
+    )
+
+
 def main() -> int:
     args = _build_parser().parse_args()
+    # T4-6.4.19：先判「开关键是否解析出来」，再判用法错误 —— 缺键是内部错误，
+    # 不能让它落进 `_usage_conflict` 的文案里被误认成「命令行写错」。
+    missing = _missing_dest_message(args)
+    if missing:
+        print(missing, file=sys.stderr)
+        return 2
     # T4-6.4.7：`--quarantine` 现在也重试（读者持句柄时改名会失败），故 `--wait-replace`
     # 对它**有意义**——T4-6.4.5 的「拒绝组合」理由已不成立，改为透传预算。
     # 真正的用法错误是「多个动作混用」与「--keep 离开 --prune-quarantine」。

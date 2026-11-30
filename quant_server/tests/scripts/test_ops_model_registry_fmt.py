@@ -554,3 +554,62 @@ def test_every_getattr_args_name_exists_on_parser():
     dests = {a.dest for a in M._build_parser()._actions}
     assert literals <= dests, f"这些名字不在 parser 的 dest 里：{sorted(literals - dests)}"
 
+
+
+def test_real_parser_always_carries_wait_replace_key():
+    """AC-1：正常 CLI 路径（含不传 `--wait-replace`）一定有该键，值不是字符串。
+
+    这条是护栏的**红线**：否则「没给开关」会被误判成「dest 漂移」。
+    """
+    for argv in ([], ["--record", "a.joblib"], ["--list", "--wait-replace", "5"]):
+        ns = M._build_parser().parse_args(argv)
+        assert hasattr(ns, M.WAIT_REPLACE_DEST), argv
+        assert getattr(ns, M.WAIT_REPLACE_DEST) in (None, 5.0), argv
+
+
+def test_missing_dest_key_refuses_to_run(monkeypatch, capsys):
+    """AC-2：解析结果缺键 → exit 2 + 内部错误文案，且绝不读/写注册表。"""
+    broken = argparse.Namespace(list=False, show=True, record=None, approve=None)
+
+    class _BrokenParser:
+        def parse_args(self, *_a, **_k):
+            return broken
+
+    monkeypatch.setattr(M, "_build_parser", lambda: _BrokenParser())
+
+    def _boom(*_a, **_k):
+        raise AssertionError("缺键时不该碰注册表")
+
+    monkeypatch.setattr(M.reg, "load", _boom)
+    monkeypatch.setattr(M.reg, "record", _boom)
+
+    assert M.main() == 2
+    err = capsys.readouterr().err
+    assert "内部错误" in err
+    assert M.WAIT_REPLACE_DEST in err
+    assert "只能配合" not in err  # 不能落进「用法错误」那条文案
+    # 修法必须可照抄：写成常量名而不是渲染后的取值（评审 M7：删掉整句曾无人杀）
+    assert "修法" in err
+    assert "dest=WAIT_REPLACE_DEST" in err
+
+
+@pytest.mark.parametrize(
+    "namespace, expect_none",
+    [
+        (argparse.Namespace(**{"wait_replace": None}), True),
+        (argparse.Namespace(**{"wait_replace": 5}), True),
+        (argparse.Namespace(**{"wait_replace_typos": 5}), False),
+        (argparse.Namespace(), False),
+    ],
+)
+def test_missing_dest_message_is_pure(namespace, expect_none):
+    """AC-4：有键（None 或数值）→ None；缺键 → 含常量名与 dest 字样的文案。"""
+    msg = M._missing_dest_message(namespace)
+    if expect_none:
+        assert msg is None
+    else:
+        assert msg is not None
+        assert M.WAIT_REPLACE_DEST in msg
+        assert "dest" in msg
+        assert "修法" in msg
+        assert "dest=WAIT_REPLACE_DEST" in msg
