@@ -5,8 +5,17 @@
   "status": "DONE",
   "created": "2026-11-30",
   "updated": "2026-12-01",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "7d2832001d44caba0e7da9c0bfe176fb9b9d0bc7"
+  ],
+  "scope": [
+    "quant_server/scripts/ops/model_registry.py",
+    "quant_server/tests/scripts/test_ops_model_registry_record_target.py",
+    "docs/review/18-二期可执行任务清单-2026-11.md",
+    "docs/09-交付记录/INDEX.md",
+    "docs/09-交付记录/REQ-20261130-t6442-artifact-file-fallback",
+    "docs/09-交付记录/.active"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-30 23:36",
@@ -22,7 +31,7 @@
     },
     "S4": {
       "at": "2026-11-30 23:47",
-      "note": "用户 m01561/m20576 授权完整权限、代批（T4-6.4.42）；13/293/1839-66、变异 4-4、①-④ PASS、⓿ 待 05"
+      "note": "用户 m01561/m20576 授权完整权限、代批（T4-6.4.42）；13/293/1839-66、变异 4-4、①-④ PASS、⓿ 待 05；S5 复跑实测（最终值）：目标 18 / 族内 298 / 全量 1844-66 / 变异 7-7"
     },
     "S5": {
       "at": "2026-12-01 00:33",
