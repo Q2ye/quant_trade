@@ -30,6 +30,18 @@ def _load_module():
 
 M = _load_module()
 
+# T4-6.4.39：`--record` 缺文件守卫（`_record_target_message`）会在 `_command` 之前拦下
+# 不存在的路径。下面这些用例只验证**参数装配/撞锁文案**，用的是 `a.joblib` 假路径配
+# `reg.record` 替身，因此按 marker 逐条绕过守卫；守卫本身由
+# `test_ops_model_registry_record_target.py` 覆盖，守卫**顺序**由本文件里未加 marker 的
+# 用例（如 `test_main_rejects_misplaced_modifiers`）守住。
+@pytest.fixture(autouse=True)
+def _skip_record_path_guard(request, monkeypatch):
+    if "fake_record_path" not in request.keywords:
+        return
+    monkeypatch.setattr(M, "_record_target_message", lambda args: None)
+
+
 
 def _entry(**extra):
     base = {
@@ -206,6 +218,7 @@ def test_wait_replace_rejects_out_of_range(bad, monkeypatch, capsys):
         (15, 16.0),  # 15 + 1 = 16 > DEFAULT(10) → 取预算 + 1
     ],
 )
+@pytest.mark.fake_record_path
 def test_wait_replace_widens_lock_wait_by_budget(
     tmp_path, monkeypatch, wait, expected_timeout
 ):
@@ -237,6 +250,7 @@ def test_wait_replace_widens_lock_wait_by_budget(
     ) == {"timeout": expected_timeout, "retry_seconds": float(wait)}
 
 
+@pytest.mark.fake_record_path
 def test_no_wait_replace_keeps_old_behaviour(tmp_path, monkeypatch):
     """AC-11：不传 --wait-replace → 调用形状与改动前**逐字一致**（只有位置参）。
 
@@ -712,6 +726,7 @@ def test_main_rejects_invalid_wait_replace_value(monkeypatch, capsys, value):
         (None, {}),
     ],
 )
+@pytest.mark.fake_record_path
 def test_valid_wait_replace_reaches_record_unchanged(
     monkeypatch, capsys, value, expect_kwargs
 ):
@@ -858,6 +873,7 @@ def test_main_rejects_bad_wait_replace_end_to_end(monkeypatch, capsys):
         ["--prune-quarantine", "--keep", "2"],
     ],
 )
+@pytest.mark.fake_record_path
 def test_argv_matrix_never_hits_missing_key_guard(monkeypatch, capsys, argv):
     """AC-3：真实 argv 矩阵逐条走完整入口，缺键护栏**从不**触发。
 

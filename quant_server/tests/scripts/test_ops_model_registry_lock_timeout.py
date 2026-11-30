@@ -28,11 +28,20 @@ def _load_cli():
 
 cli = _load_cli()
 
+# 同 fmt 文件：这些用例用 `a.joblib` 假路径配 `reg.record` 替身，只验证撞锁文案。
+@pytest.fixture(autouse=True)
+def _skip_record_path_guard(request, monkeypatch):
+    if "fake_record_path" not in request.keywords:
+        return
+    monkeypatch.setattr(cli, "_record_target_message", lambda args: None)
+
+
 
 def _boom(*args, **kwargs):
     raise cli.reg.RegistryLockTimeout("等待模型注册表写锁超时（10.00s）: /tmp/x.lock")
 
 
+@pytest.mark.fake_record_path
 def test_record_lock_timeout_exits_2(monkeypatch, capsys):
     """AC-1：record 撞锁 → 退出码 2，stderr 给出原因与下一步。"""
     monkeypatch.setattr(cli.reg, "record", _boom)
@@ -61,6 +70,7 @@ def test_other_write_paths_also_exit_2(monkeypatch, capsys, argv):
     assert "另一进程" in err
 
 
+@pytest.mark.fake_record_path
 def test_non_lock_error_is_not_swallowed(monkeypatch):
     """AC-3：非锁异常照常冒泡（不被转成 2，避免把真失败说成"重试就好"）。"""
 
@@ -74,6 +84,7 @@ def test_non_lock_error_is_not_swallowed(monkeypatch):
         cli.main()
 
 
+@pytest.mark.fake_record_path
 def test_success_path_still_exits_0(monkeypatch, capsys):
     """AC-4：成功登记退出码仍为 0，文案逐字不变。"""
     monkeypatch.setattr(

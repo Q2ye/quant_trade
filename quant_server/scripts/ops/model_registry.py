@@ -339,6 +339,40 @@ def _command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _record_target_message(args: argparse.Namespace) -> Optional[str]:
+    """`--record` 的路径守卫（T4-6.4.39）。
+
+    为什么在 CLI 层拦：库层 `artifact_id()` 对不存在的路径抛 `FileNotFoundError`
+    （traceback + 退出码 1），对目录在 Windows 上抛 `PermissionError`（会被
+    `_replace_hint` 误指成「替换预算不足」，指引方向全错）。两者都是用法错误
+    （路径打错 / 还没训练完），应给一行下一步 + 退出码 2。
+    """
+    raw = getattr(args, "record", None)
+    if not raw:
+        return None
+    path = Path(raw)
+    if path.is_file():
+        return None
+    if path.exists():
+        return (
+            f"--record 指向的不是文件：{raw}"
+            "（目录不能当工件登记）。下一步：给出 .joblib 文件本身的完整路径。"
+        )
+    return (
+        f"--record 指向的工件不存在：{raw}"
+        "。下一步：确认路径拼写，或先跑训练让工件落到 storage/models/ 下。"
+    )
+
+
+def _missing_record_hint(exc: OSError) -> str:
+    """`--record` 找不到文件时的兜底提示（T4-6.4.39，竞态窗口用）。"""
+    name = getattr(exc, "filename", None) or "（路径未知）"
+    return (
+        f"--record 指向的工件不存在：{name}"
+        "。下一步：确认路径拼写，或先跑训练让工件落到 storage/models/ 下。"
+    )
+
+
 _WRITE_ATTRS = ("record", "approve", "rollback")
 _ACTION_ATTRS = ("list", "show", *_WRITE_ATTRS, "quarantine", "prune_quarantine")
 _ACTION_FLAGS = {
@@ -540,6 +574,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if conflict:
         print(conflict, file=sys.stderr)
         return 2
+    # T4-6.4.39：`--record` 的路径守卫放在**用法判定之后**、`_command` 之前。
+    # 评审 M1：早先放在 `_usage_conflict` 之前，会把「动作互斥」（`--list --record x`）
+    # 与「修饰参数适用面」（`--record x --strategy s`）的既有文案顶掉 —— 用户先看到的
+    # 应该是「命令写错了」，而不是「路径不存在」。仍先于 `_command`，故非法路径下
+    # 注册表零调用（04 AC-5）。
+    record_problem = _record_target_message(args)
+    if record_problem:
+        print(record_problem, file=sys.stderr)
+        return 2
     try:
         return _command(args)
     except reg.RegistryLockTimeout as exc:
@@ -551,6 +594,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # T4-6.4.4：坏档时写入被拒（不再静默清表），退出码 2 + 可执行提示。
         print(_corrupt_hint(exc), file=sys.stderr)
         return 2
+    except FileNotFoundError as exc:
+        # T4-6.4.39：守卫与登记之间有时间窗（工件被清理/重写），竞态下也要给
+        # 一行提示而不是 traceback；其它动作的 FileNotFoundError 继续原样抛。
+        if getattr(args, "record", None):
+            print(_missing_record_hint(exc), file=sys.stderr)
+            return 2
+        raise
     except PermissionError as exc:
         # T4-6.4.5：替换预算耗尽 → 落成可执行的下一步，而不是裸 traceback（退出码 1
         # 会与「参数写错」混淆，也没告诉运维 --wait-replace 这条路）。
