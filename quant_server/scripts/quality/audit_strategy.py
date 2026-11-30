@@ -18,6 +18,7 @@
     🔴 B 硬编码凭证     token/password/api_key/secret 等键 + 字符串字面量
     🔴 D 参数越界       止损 ∉ (0,1) / 止损幅度 > 止盈幅度 / 最大持仓 ∉ (0,100] / 仓位 ∉ [0,1]
     🔴 G 控制字符       源码里的 C0 段（不含 TAB/LF/CR）与 DEL，会静默破坏 docstring
+    🔴 H 不可见 Unicode 零宽/双向控制（U+200B 等 13 个）+ 非首字节 BOM
     🟡 C 除零无保护     除法右侧为变量（启发式，不阻断，避免误报淹没）
     🟡 E 止损符号遗留   `stop_loss` 负数写法（方向易读错，应迁移为 `stop_loss_pct` 正数）
     ⚪ F 豁免           ATR 倍数式止损（`atr_stop_mult`）等合法例外
@@ -73,6 +74,18 @@ CONTROL_CHARS = frozenset(
 #: 报告里最多列出多少处位置（其余只计总数，避免粘错的二进制片段刷屏）
 CONTROL_CHARS_SHOWN = 3
 
+#: 不可见 Unicode：零宽/连接符 4 个 + 双向嵌入覆盖 U+202A~U+202E + 双向隔离 U+2066~U+2069。
+#: 它们在编辑器里不可见：`U+202E` 能把显示顺序反转（看见的代码不是真代码），
+#: `U+200B` 混进标识符会让搜索/替换失效。`U+FEFF`(BOM) 不在此表 —— 它按位置判。
+INVISIBLE_CHARS = frozenset(
+    [0x200B, 0x200C, 0x200D, 0x2060]
+    + list(range(0x202A, 0x202F))
+    + list(range(0x2066, 0x206A))
+)
+
+#: BOM 只在文件首字节合法（T4-6.4.8 为注册表读入口支持过 BOM）；出现在中间必须报。
+BOM_CHAR = "\ufeff"
+
 #: 止损键（跌幅阈值语义）
 STOP_LOSS_POSITIVE_KEYS = ("stop_loss_pct", "hard_stop_pct")
 STOP_LOSS_LEGACY_KEYS = ("stop_loss",)
@@ -92,7 +105,7 @@ class Issue(NamedTuple):
     """一条检查结果。"""
 
     level: str          # 🔴 / 🟡 / ⚪
-    code: str           # A / B / C / D / E / F / G
+    code: str           # A / B / C / D / E / F / G / H
     file: str
     line: int
     message: str
@@ -270,6 +283,35 @@ def _scan_control_chars(text: str, rel: str) -> List[Issue]:
     )]
 
 
+def _scan_invisible_chars(text: str, rel: str) -> List[Issue]:
+    """H：不可见 Unicode（阻断级）。
+
+    与 G（控制字符）同层：每文件最多 1 条，消息给首处行号 + 前若干处位置。
+    `U+FEFF` 只在 ``text[0]`` 时豁免（文件头 BOM 是合法编码标记），其余位置照报 ——
+    中途出现的 BOM 会被当成普通字符进字符串或标识符，与「文件头 BOM」语义完全不同。
+    """
+    hits: List[Tuple[int, int, str]] = []          # (行, 列, 码位标签)
+    for idx, line in enumerate(text.split("\n"), start=1):
+        for col, ch in enumerate(line, start=1):
+            code = ord(ch)
+            if code in INVISIBLE_CHARS:
+                hits.append((idx, col, f"U+{code:04X}"))
+            elif ch == BOM_CHAR and not (idx == 1 and col == 1):
+                hits.append((idx, col, "U+FEFF/BOM"))
+    if not hits:
+        return []
+
+    first_line = hits[0][0]
+    shown = "；".join(
+        f"第{line}行第{col}列 {label}" for line, col, label in hits[:CONTROL_CHARS_SHOWN]
+    )
+    extra = "" if len(hits) <= CONTROL_CHARS_SHOWN else " 等"
+    return [Issue(
+        "🔴", "H", rel, first_line,
+        f"不可见字符 {len(hits)} 处（{shown}{extra}）—— 零宽/双向控制会隐藏真实代码",
+    )]
+
+
 # ---------------------------------------------------------------- 主扫描
 
 
@@ -288,6 +330,7 @@ def _audit_file(path: Path, root: Path) -> List[Issue]:
 
     # 必须先于 ast.parse：语法错分支会提前 return，否则「语法错 + 控制字符」会丢掉 G
     issues.extend(_scan_control_chars(text, rel))
+    issues.extend(_scan_invisible_chars(text, rel))
 
     try:
         tree = ast.parse(text)
