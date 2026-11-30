@@ -6,7 +6,7 @@
 | # | 门 | 命令 | 拦什么 |
 |:--|:---|:---|:---|
 | 0 | **交付预检** | `scripts/quality/check_delivery.py check --quiet` | 当前 REQ 的 S1–S5 产物没补齐（无 REQ 则 SKIP） |
-| 1 | **质量门** | `scripts/quality/audit_strategy.py` | 策略代码：未来函数 / 硬编码凭证 / 除零 / 参数越界 |
+| 1 | **质量门** | `scripts/quality/audit_strategy.py` | 策略代码：未来函数 / 硬编码凭证 / 除零 / 参数越界 / 控制字符 |
 | 2 | **回归门** | `pytest -q` | 任何新增失败（2026-09-15 已清至 0 failed / 0 errors，基线 276 passed） |
 | 3 | **范围门** | `git diff --name-only`（含未跟踪） | 改动是否超出本次声明的范围 |
 | 4 | **巡检门** | `scripts/quality/sync_strategy_code.py`（只读） | live 实例 磁盘 ↔ DB 策略代码分叉（豁免见 `sync_baseline.json`） |

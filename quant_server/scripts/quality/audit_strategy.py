@@ -17,6 +17,7 @@
     🔴 A 未来函数       `shift(-N)` / `.iloc[i+N]` / `.iloc[N+i]`
     🔴 B 硬编码凭证     token/password/api_key/secret 等键 + 字符串字面量
     🔴 D 参数越界       止损 ∉ (0,1) / 止损幅度 > 止盈幅度 / 最大持仓 ∉ (0,100] / 仓位 ∉ [0,1]
+    🔴 G 控制字符       源码里的 C0 段（不含 TAB/LF/CR）与 DEL，会静默破坏 docstring
     🟡 C 除零无保护     除法右侧为变量（启发式，不阻断，避免误报淹没）
     🟡 E 止损符号遗留   `stop_loss` 负数写法（方向易读错，应迁移为 `stop_loss_pct` 正数）
     ⚪ F 豁免           ATR 倍数式止损（`atr_stop_mult`）等合法例外
@@ -63,6 +64,15 @@ RE_ILOC_FUTURE = re.compile(
     r"\.iloc\[\s*(?:[A-Za-z_]\w*\s*\+\s*\d+|\d+\s*\+\s*[A-Za-z_]\w*)\s*\]"
 )
 
+#: 源码里必须为 0 的码位：C0 段去掉 TAB(9)/LF(10)/CR(13)，再加 DEL(127)。
+#: 控制字符在编辑器与终端里不可见 —— T4-6.4.22 的 3 个 BEL 就是这样混进 docstring 的。
+CONTROL_CHARS = frozenset(
+    [code for code in range(0x20) if code not in (0x09, 0x0A, 0x0D)] + [0x7F]
+)
+
+#: 报告里最多列出多少处位置（其余只计总数，避免粘错的二进制片段刷屏）
+CONTROL_CHARS_SHOWN = 3
+
 #: 止损键（跌幅阈值语义）
 STOP_LOSS_POSITIVE_KEYS = ("stop_loss_pct", "hard_stop_pct")
 STOP_LOSS_LEGACY_KEYS = ("stop_loss",)
@@ -82,7 +92,7 @@ class Issue(NamedTuple):
     """一条检查结果。"""
 
     level: str          # 🔴 / 🟡 / ⚪
-    code: str           # A / B / C / D / E / F
+    code: str           # A / B / C / D / E / F / G
     file: str
     line: int
     message: str
@@ -230,6 +240,36 @@ def _scan_division(tree: ast.AST, rel: str) -> List[Issue]:
     return issues
 
 
+def _scan_control_chars(text: str, rel: str) -> List[Issue]:
+    """G：源码里的控制字符（阻断级）。
+
+    控制字符在编辑器/终端里不可见，混进 docstring 会污染 ``--help``、日志与文档生成，
+    混进字符串字面量还可能改变实际行为（BEL 会让终端响铃）。故每个文件**最多报 1 条**：
+    控制字符常成片出现，逐字符报会把报告淹掉；消息里给首处行号 + 前若干处位置即可定位。
+    """
+    hits: List[Tuple[int, int, int]] = []          # (行, 列, 码位)
+    # 必须用 split("\n") 而不是 splitlines()：str.splitlines() 把 0x0B/0x0C/0x1C-0x1E
+    # 也当行边界，这些字符在切分时被丢掉 → 永不报（评审 M1 实测 5/30 码位漏报，且
+    # 0x0C 会让后续行号整体后移）。
+    for idx, line in enumerate(text.split("\n"), start=1):
+        for col, ch in enumerate(line, start=1):
+            code = ord(ch)
+            if code in CONTROL_CHARS:
+                hits.append((idx, col, code))
+    if not hits:
+        return []
+
+    first_line = hits[0][0]
+    shown = "；".join(
+        f"第{line}行第{col}列 0x{code:02X}" for line, col, code in hits[:CONTROL_CHARS_SHOWN]
+    )
+    extra = "" if len(hits) <= CONTROL_CHARS_SHOWN else " 等"
+    return [Issue(
+        "🔴", "G", rel, first_line,
+        f"控制字符 {len(hits)} 处（{shown}{extra}）—— 会静默破坏字符串/docstring",
+    )]
+
+
 # ---------------------------------------------------------------- 主扫描
 
 
@@ -245,6 +285,9 @@ def _audit_file(path: Path, root: Path) -> List[Issue]:
             issues.append(Issue("🔴", "A", rel, idx, "`shift(-N)` 未来数据访问"))
         if RE_ILOC_FUTURE.search(line):
             issues.append(Issue("🔴", "A", rel, idx, "`.iloc[i+N]` 访问未来行"))
+
+    # 必须先于 ast.parse：语法错分支会提前 return，否则「语法错 + 控制字符」会丢掉 G
+    issues.extend(_scan_control_chars(text, rel))
 
     try:
         tree = ast.parse(text)
