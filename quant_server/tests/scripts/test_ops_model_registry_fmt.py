@@ -613,3 +613,195 @@ def test_missing_dest_message_is_pure(namespace, expect_none):
         assert "dest" in msg
         assert "修法" in msg
         assert "dest=WAIT_REPLACE_DEST" in msg
+
+
+# ------------------------------------- _seconds_problem / 取值护栏（T4-6.4.21）
+def _namespace(**overrides):
+    """完整解析结果（`_usage_conflict` 会读全部动作位，残缺 Namespace 会 AttributeError）。"""
+    base = {
+        "list": False,
+        "show": False,
+        "record": None,
+        "approve": None,
+        "rollback": False,
+        "target": None,
+        "quarantine": False,
+        "prune_quarantine": False,
+        "keep": None,
+        "actor": "operator",
+        "strategy": None,
+        M.WAIT_REPLACE_DEST: None,
+    }
+    base.update(overrides)
+    return argparse.Namespace(**base)
+
+
+@pytest.mark.parametrize("value", [5, 0, 60])
+def test_seconds_problem_accepts_valid_values(value):
+    """AC-1：0~60 的有限数字（含端点）合法。"""
+    assert M._seconds_problem(value) is None
+
+
+@pytest.mark.parametrize(
+    "value, expect",
+    [
+        ("abc", "不是数字（秒）"),
+        (-1, "取值区间 0~60 秒"),
+        (61, "取值区间 0~60 秒"),
+        (float("nan"), "必须是有限数字（秒）"),
+        (float("inf"), "必须是有限数字（秒）"),
+        (True, "不是数字（秒）"),
+    ],
+)
+def test_seconds_problem_rejects_invalid_values(value, expect):
+    """AC-2：字符串/负数/超上限/nan/inf/bool → 非空问题描述，且分类正确。
+
+    `True` 必须按「不是数字」处理：`float(True) == 1.0`，放过就会静默变成 1 秒。
+    """
+    problem = M._seconds_problem(value)
+    assert problem is not None, value
+    assert expect in problem, (value, problem)
+    # 精确渲染：`{value!r}` → `{value}` 会把 `'abc'` 变成 `abc`，这条断言是唯一能杀的
+    # （T4-6.4.21 评审 N2 曾以 65 passed 存活）。
+    assert repr(value) in problem, (value, problem)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("abc", id="text"),
+        pytest.param(-1, id="negative"),
+        pytest.param(61, id="too-large"),
+        pytest.param(float("nan"), id="nan"),
+        pytest.param(float("inf"), id="inf"),
+        pytest.param(True, id="bool"),
+        pytest.param(10**309, id="huge-int"),
+    ],
+)
+def test_main_rejects_invalid_wait_replace_value(monkeypatch, capsys, value):
+    """AC-3/AC-4：运行期护栏给出非法值 → exit 2 + 「取值非法」，且绝不碰注册表。"""
+    ns = _namespace(record="a.joblib", **{M.WAIT_REPLACE_DEST: value})
+
+    class _Parser:
+        def parse_args(self, *_a, **_k):
+            return ns
+
+    monkeypatch.setattr(M, "_build_parser", lambda: _Parser())
+
+    def _boom(*_a, **_k):
+        raise AssertionError("取值非法时不该碰注册表")
+
+    monkeypatch.setattr(M.reg, "record", _boom)
+    monkeypatch.setattr(M.reg, "load", _boom)
+
+    assert M.main() == 2
+    err = capsys.readouterr().err
+    assert "取值非法" in err
+    assert "0~60" in err
+    # AC-4 的「无 traceback」要有显式证据：`10**309` 曾在此抛未捕获 `OverflowError`（评审 M1）。
+    assert "Traceback" not in err
+
+
+@pytest.mark.parametrize(
+    "value, expect_kwargs",
+    [
+        (5, {"timeout": 10.0, "retry_seconds": 5}),
+        (0, {"timeout": 10.0, "retry_seconds": 0}),
+        (60, {"timeout": 61.0, "retry_seconds": 60}),
+        (None, {}),
+    ],
+)
+def test_valid_wait_replace_reaches_record_unchanged(
+    monkeypatch, capsys, value, expect_kwargs
+):
+    """AC-5：合法值（含端点与「未给」）行为一字不变——透传给 `record` 的 kwargs 不变。"""
+    seen: list[dict] = []
+
+    def _fake_record(path, **kwargs):
+        seen.append(dict(kwargs))
+        return {"id": "sha256:deadbeef", "file": Path(path).name}
+
+    monkeypatch.setattr(M.reg, "record", _fake_record)
+    monkeypatch.setattr(M.reg, "registry_path", lambda base=None: Path("a.json"))
+
+    ns = _namespace(record="a.joblib", **{M.WAIT_REPLACE_DEST: value})
+
+    class _Parser:
+        def parse_args(self, *_a, **_k):
+            return ns
+
+    monkeypatch.setattr(M, "_build_parser", lambda: _Parser())
+
+    assert M.main() == 0
+    assert seen == [expect_kwargs]
+
+
+def test_cli_and_runtime_guard_share_wording(capsys):
+    """AC-6：CLI 入口（`_seconds_arg`）与运行期护栏对同一个坏值给出同一措辞。"""
+    with pytest.raises(SystemExit) as ei:
+        M._build_parser().parse_args(["--list", "--wait-replace", "abc"])
+    assert ei.value.code == 2
+    # 只有退出码不足以支撑「同措辞」—— argparse 自己也发 2（评审 M2）。
+    cli_err = capsys.readouterr().err
+    assert "不是数字（秒）：'abc'" in cli_err
+
+    guarded = M._wait_replace_value_message(
+        argparse.Namespace(**{M.WAIT_REPLACE_DEST: "abc"})
+    )
+    assert guarded is not None
+    assert "不是数字（秒）：'abc'" in guarded
+
+    with pytest.raises(SystemExit) as ei_range:
+        M._build_parser().parse_args(["--list", "--wait-replace", "61"])
+    assert ei_range.value.code == 2
+    assert "取值区间 0~60 秒，收到 61.0" in capsys.readouterr().err
+
+def test_huge_int_is_rejected_without_repr_blowup():
+    """AC-2 补充：`10**5000` 不能因 `repr` 超长而抛 `ValueError`（评审 M1）。
+
+    Python 3.11 起 int→str 有 4300 位上限，文案若插值 `value!r` 会自己炸；
+    因此超大整数分支的文案不含数值。
+    """
+    for value in (10**5000, -(10**5000)):
+        problem = M._seconds_problem(value)
+        assert problem is not None
+        assert "超出浮点范围" in problem
+
+
+def test_seconds_arg_delegates_to_seconds_problem(monkeypatch):
+    """AC-6 补充：`_seconds_arg` 必须**复用** `_seconds_problem`，不许另写一套判定。
+
+    直接钉住委托关系（评审 N10：`_seconds_arg` 独立实现、同决策不同文案 → 65 passed 存活）。
+    """
+    monkeypatch.setattr(M, "_seconds_problem", lambda value: "sentinel")
+
+    with pytest.raises(argparse.ArgumentTypeError, match="sentinel"):
+        M._seconds_arg("5")
+
+
+def test_value_guard_runs_before_usage_conflict(monkeypatch, capsys):
+    """AC-3 补充：非法取值与用法冲突同时存在时，报「取值非法」而不是用法冲突（评审 N1）。
+
+    顺序错了也不会崩，只会给出误导性的修法（让人去删 `--list` 而不是改取值）。
+    """
+    ns = _namespace(list=True, **{M.WAIT_REPLACE_DEST: "abc"})
+
+    class _Parser:
+        def parse_args(self, *_a, **_k):
+            return ns
+
+    monkeypatch.setattr(M, "_build_parser", lambda: _Parser())
+
+    assert M.main() == 2
+    err = capsys.readouterr().err
+    assert "取值非法" in err
+    assert "只能配合" not in err
+
+
+def test_value_guard_tolerates_missing_key():
+    """AC-3 补充：缺键不该让取值护栏抛 `AttributeError`（评审 N4：`getattr`→`args.x` 存活）。
+
+    缺键归缺键护栏管（T4-6.4.19）；取值护栏必须对残缺 Namespace 保持沉默。
+    """
+    assert M._wait_replace_value_message(argparse.Namespace()) is None
+

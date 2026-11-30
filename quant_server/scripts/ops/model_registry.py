@@ -131,23 +131,47 @@ def _lock_timeout_hint(exc: Exception) -> str:
     )
 
 
+def _seconds_problem(value: object) -> str | None:
+    """`--wait-replace` 取值的问题描述（`None` = 合法）。T4-6.4.21
+
+    CLI 入口（`_seconds_arg`）与运行期护栏（`_wait_replace_value_message`）共用本函数：
+    两处各写一套区间/文案，口径迟早漂移——T4-6.4.10 正是修过一次同类问题。
+
+    `bool` 显式判非法：`float(True) == 1.0`，不拦就会让 `--wait-replace True` 静默变成「1 秒」。
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return f"不是数字（秒）：{value!r}"
+    try:
+        number = float(value)
+    except OverflowError:
+        # 超大 int（10**309 起）转 float 会抛 OverflowError：不在这里拦，异常会冒到
+        # main() 之外变成 traceback（T4-6.4.21 评审 M1）。文案刻意不插值 value!r ——
+        # 10**5000 的十进制表示超过 Python 3.11 的 4300 位上限，插值本身会抛 ValueError。
+        return "取值区间 0~60 秒，收到超出浮点范围的整数"
+    if not math.isfinite(number):
+        return f"必须是有限数字（秒）：{value!r}"
+    if not 0.0 <= number <= 60.0:
+        return f"--wait-replace 取值区间 0~60 秒，收到 {value!r}"
+    return None
+
+
 def _seconds_arg(text: str) -> float:
     """`--wait-replace` 的入参校验（CLI 是唯一允许放宽预算的入口，必须显式给对）。
 
     区间上限 60s：再长就等于「让写者按住锁一分钟」，与它想解决的「读者长驻」不成比例
     （真实场景是杀软/备份的秒级扫描）。`nan`/`inf` 会被 `math.isfinite` 拦下——
     `inf` 会让重试预算无穷（`_checked_retry_seconds` 也会拒，但这里先给出用法错误更友好）。
+
+    取值判定统一走 `_seconds_problem`（T4-6.4.21）：运行期护栏用同一个函数，
+    两条入口的区间与文案因此不可能漂移。
     """
     try:
         value = float(text)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(f"不是数字（秒）：{text!r}") from exc
-    if not math.isfinite(value):
-        raise argparse.ArgumentTypeError(f"必须是有限数字（秒）：{text!r}")
-    if not 0.0 <= value <= 60.0:
-        raise argparse.ArgumentTypeError(
-            f"--wait-replace 取值区间 0~60 秒，收到 {text!r}"
-        )
+    problem = _seconds_problem(value)
+    if problem is not None:
+        raise argparse.ArgumentTypeError(problem)
     return value
 
 
@@ -351,6 +375,26 @@ def _missing_dest_message(args: argparse.Namespace) -> str | None:
     )
 
 
+def _wait_replace_value_message(args: argparse.Namespace) -> str | None:
+    """取值护栏：`--wait-replace` 给了就必须是 0~60 的有限数字（T4-6.4.21）。
+
+    为什么要在 `main()` 里再拦一次：`_seconds_arg` 只在 `parse_args` 那条路上生效。
+    手工拼 `Namespace`、今后改从配置/环境变量注入、或测试替身给出的值都不经过它，
+    而 `_write_kwargs` 会直接拿去算 `timeout = retry + 1.0`：
+    字符串 → 未捕获 `TypeError`（traceback + exit 1）；`inf` → 等锁上限无穷（永不超时）；
+    `61` → 绕过 CLI 的 60s 上限；`True` → 静默当成 1 秒。
+    """
+    value = getattr(args, WAIT_REPLACE_DEST, None)
+    if value is None:
+        return None
+    problem = _seconds_problem(value)
+    if problem is None:
+        return None
+    return (
+        f"--wait-replace 取值非法（{problem}）。拒绝执行：按 0~60 秒给，或去掉该开关。"
+    )
+
+
 def main() -> int:
     args = _build_parser().parse_args()
     # T4-6.4.19：先判「开关键是否解析出来」，再判用法错误 —— 缺键是内部错误，
@@ -358,6 +402,12 @@ def main() -> int:
     missing = _missing_dest_message(args)
     if missing:
         print(missing, file=sys.stderr)
+        return 2
+    # T4-6.4.21：键在但值非法也要拦在 `_usage_conflict` / `_command` 之前 ——
+    # 取值错误是用法规格问题，不能让它崩在 `_write_kwargs` 里变成 traceback。
+    bad_value = _wait_replace_value_message(args)
+    if bad_value:
+        print(bad_value, file=sys.stderr)
         return 2
     # T4-6.4.7：`--quarantine` 现在也重试（读者持句柄时改名会失败），故 `--wait-replace`
     # 对它**有意义**——T4-6.4.5 的「拒绝组合」理由已不成立，改为透传预算。
