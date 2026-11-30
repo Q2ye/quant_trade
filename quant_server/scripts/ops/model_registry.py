@@ -139,6 +139,18 @@ def _lock_timeout_hint(exc: Exception) -> str:
     )
 
 
+# `--wait-replace` 取值错误的文案（T4-6.4.23：单一来源）。
+#
+# 同一句文案有两处入口：CLI 入参校验（`_seconds_arg`，拿原始字符串）与运行期护栏
+# （`_seconds_problem`，拿已解析的数值）。两处各自写字面量时，加个前缀/换个标点就会
+# 悄悄变成两套措辞——T4-6.4.10 修过一次同类漂移。故抽成常量，并由
+# `tests/scripts/test_ops_model_registry_seconds_msgs.py` 的 AST 守卫锁死「各出现 1 次」。
+SECONDS_NOT_NUMBER = "不是数字（秒）"
+SECONDS_NOT_FINITE = "必须是有限数字（秒）"
+SECONDS_OUT_OF_RANGE = "--wait-replace 取值区间 0~60 秒"
+SECONDS_OVERFLOW = "取值区间 0~60 秒，收到超出浮点范围的整数"
+
+
 def _seconds_problem(value: object) -> str | None:
     """`--wait-replace` 取值的问题描述（`None` = 合法）。T4-6.4.21
 
@@ -148,18 +160,18 @@ def _seconds_problem(value: object) -> str | None:
     `bool` 显式判非法：`float(True) == 1.0`，不拦就会让 `--wait-replace True` 静默变成「1 秒」。
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return f"不是数字（秒）：{value!r}"
+        return f"{SECONDS_NOT_NUMBER}：{value!r}"
     try:
         number = float(value)
     except OverflowError:
         # 超大 int（10**309 起）转 float 会抛 OverflowError：不在这里拦，异常会冒到
         # main() 之外变成 traceback（T4-6.4.21 评审 M1）。文案刻意不插值 value!r ——
         # 10**5000 的十进制表示超过 Python 3.11 的 4300 位上限，插值本身会抛 ValueError。
-        return "取值区间 0~60 秒，收到超出浮点范围的整数"
+        return SECONDS_OVERFLOW
     if not math.isfinite(number):
-        return f"必须是有限数字（秒）：{value!r}"
+        return f"{SECONDS_NOT_FINITE}：{value!r}"
     if not 0.0 <= number <= 60.0:
-        return f"--wait-replace 取值区间 0~60 秒，收到 {value!r}"
+        return f"{SECONDS_OUT_OF_RANGE}，收到 {value!r}"
     return None
 
 
@@ -176,7 +188,7 @@ def _seconds_arg(text: str) -> float:
     try:
         value = float(text)
     except ValueError as exc:
-        raise argparse.ArgumentTypeError(f"不是数字（秒）：{text!r}") from exc
+        raise argparse.ArgumentTypeError(f"{SECONDS_NOT_NUMBER}：{text!r}") from exc
     problem = _seconds_problem(value)
     if problem is not None:
         raise argparse.ArgumentTypeError(problem)
