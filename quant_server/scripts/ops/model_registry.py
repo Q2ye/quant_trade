@@ -17,7 +17,7 @@ import argparse
 import math
 import sys
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Dict, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -96,7 +96,14 @@ def _build_parser() -> argparse.ArgumentParser:
             f"配合 --prune-quarantine：保留最新 N 份备份（默认 {reg.QUARANTINE_KEEP_DEFAULT}）"
         ),
     )
-    ap.add_argument("--actor", default="operator", help="操作人（写入 history）")
+    ap.add_argument(
+        "--actor",
+        default=argparse.SUPPRESS,
+        help=(
+            "操作人（写入 history；只对 --approve / --rollback 有意义）。"
+            "未给时按 operator 记录"
+        ),
+    )
     ap.add_argument(
         f"--{WAIT_REPLACE_DEST.replace('_', '-')}",
         dest=WAIT_REPLACE_DEST,
@@ -238,6 +245,9 @@ def _write_kwargs(args: argparse.Namespace) -> dict:
 def _command(args: argparse.Namespace) -> int:
     path = reg.registry_path()
     extra = _write_kwargs(args)
+    # T4-6.4.20：`--actor` 用 SUPPRESS 默认值，「没给」时这里兜底回 operator，
+    # 写进 history 的内容与改动前逐字一致。
+    actor = getattr(args, "actor", None) or "operator"
     if args.prune_quarantine:
         keep = args.keep if args.keep is not None else reg.QUARANTINE_KEEP_DEFAULT
         # 先报「要保留几份、原有几份」，再执行——删除动作要留下可复查的痕迹。
@@ -270,7 +280,7 @@ def _command(args: argparse.Namespace) -> int:
         return 0
     if args.approve:
         result = reg.approve(
-            args.approve, actor=args.actor, strategy_id=args.strategy, **extra
+            args.approve, actor=actor, strategy_id=args.strategy, **extra
         )
         scope = f"策略 {args.strategy} " if args.strategy else ""
         prev = result["previous"] or "（无）"
@@ -278,7 +288,7 @@ def _command(args: argparse.Namespace) -> int:
         return 0
     if args.rollback:
         result = reg.rollback(
-            actor=args.actor, target=args.target, strategy_id=args.strategy, **extra
+            actor=actor, target=args.target, strategy_id=args.strategy, **extra
         )
         scope = f"策略 {args.strategy} " if args.strategy else ""
         prev = result["previous"] or "（无）"
@@ -346,6 +356,50 @@ def _usage_conflict(args: argparse.Namespace) -> str | None:
             "--wait-replace 只能配合 --record/--approve/--rollback/--quarantine 使用"
             "（--list/--show 不涉及注册表替换或改名，给了也不会被用到）"
         )
+    return _modifier_conflict(args)
+
+
+# 修饰参数 ↔ 动作的适用面（T4-6.4.20）。
+# 为什么要有这张表：`--target` / `--actor` / `--strategy` 都只对部分动作有意义，
+# 而 `_command()` 是按固定顺序 if-return 的 —— 不适用的组合此前**静默退出 0**，
+# 运维会以为「登记进某策略的指针」「审计日志里留了操作人」真的生效了。
+_MODIFIER_ACTIONS: Dict[str, Tuple[Optional[str], ...]] = {
+    # 回滚目标只对 --rollback 有意义；单独出现（无动作）走默认列表分支，也不用它。
+    "target": ("rollback",),
+    # 操作人写进 history，只有真正写历史的两条路会落盘。
+    "actor": ("approve", "rollback"),
+    # 策略指针既可读（--list / 默认列表）也可写（--approve / --rollback）。
+    "strategy": ("approve", "rollback", "list", None),
+}
+
+_MODIFIER_FLAGS = {
+    "target": "--target",
+    "actor": "--actor",
+    "strategy": "--strategy",
+}
+
+_MODIFIER_NOTES = {
+    "target": "--target 只能配合 --rollback 使用（其它动作不使用回滚目标）",
+    "actor": "--actor 只对会写 history 的动作有意义（--approve / --rollback）",
+    "strategy": (
+        "--strategy 只配合 --approve / --rollback / --list 使用"
+        "（--record 不写策略指针；--show / --quarantine / --prune-quarantine 不读也不写）"
+    ),
+}
+
+
+def _modifier_conflict(args: argparse.Namespace) -> Optional[str]:
+    """修饰参数给了但当前动作用不上 → 一行用法错误（T4-6.4.20）。"""
+    chosen = [attr for attr in _ACTION_ATTRS if getattr(args, attr, None)]
+    action = chosen[0] if len(chosen) == 1 else None
+    for attr in ("target", "actor", "strategy"):
+        if getattr(args, attr, None) is None:
+            continue
+        if action not in _MODIFIER_ACTIONS[attr]:
+            return (
+                f"{_MODIFIER_NOTES[attr]}（收到 {_MODIFIER_FLAGS[attr]}；"
+                "按完整命令核对一次再重跑）"
+            )
     return None
 
 

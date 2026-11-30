@@ -628,7 +628,8 @@ def _namespace(**overrides):
         "quarantine": False,
         "prune_quarantine": False,
         "keep": None,
-        "actor": "operator",
+        # T4-6.4.20：`--actor` 用 argparse.SUPPRESS，未给时解析结果里没有这个键；
+        # 辅助函数必须照同一形状构造，否则「给了却被忽略」在用例里永远暴露不出来。
         "strategy": None,
         M.WAIT_REPLACE_DEST: None,
     }
@@ -903,3 +904,112 @@ def test_bare_str_argv_is_rejected(monkeypatch):
     with pytest.raises(TypeError) as ei:
         M.main("--list")
     assert "不接受裸 str" in str(ei.value)
+
+
+# ------------------------------------- 修饰参数适用面（T4-6.4.20）
+
+def _flag_of(note: str) -> str:
+    """从期望文案里取出参数名，用来断言「点名的就是该参数」。"""
+    for flag in ("--target", "--actor", "--strategy"):
+        if flag in note:
+            return flag
+    raise AssertionError(f"期望文案里没有参数名：{note}")
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"rollback": True, "target": "sha256:deadbeef"},
+        {"approve": "sha256:deadbeef", "actor": "bob"},
+        {"rollback": True, "actor": "bob", "strategy": "etf_bottom"},
+        {"list": True, "strategy": "etf_bottom"},
+        {"strategy": "etf_bottom"},
+        {"approve": "sha256:deadbeef", "strategy": "etf_bottom"},
+        {"record": "a.joblib"},
+    ],
+)
+def test_modifier_conflict_allows_meaningful_combinations(kwargs):
+    """AC-4：修饰参数与动作匹配时不拦。"""
+    assert M._modifier_conflict(_namespace(**kwargs)) is None
+
+
+@pytest.mark.parametrize(
+    "kwargs, expect",
+    [
+        ({"record": "a.joblib", "strategy": "etf_bottom"}, "--strategy 只配合"),
+        ({"show": True, "strategy": "etf_bottom"}, "--strategy 只配合"),
+        ({"quarantine": True, "strategy": "etf_bottom"}, "--strategy 只配合"),
+        ({"prune_quarantine": True, "strategy": "etf_bottom"}, "--strategy 只配合"),
+        ({"list": True, "target": "sha256:deadbeef"}, "--target 只能配合 --rollback"),
+        ({"record": "a.joblib", "target": "sha256:deadbeef"}, "--target 只能配合"),
+        ({"list": True, "actor": "bob"}, "--actor 只对会写 history"),
+        ({"show": True, "actor": "bob"}, "--actor 只对会写 history"),
+        ({"record": "a.joblib", "actor": "bob"}, "--actor 只对会写 history"),
+        ({"target": "sha256:deadbeef"}, "--target 只能配合 --rollback"),
+        ({"actor": "bob"}, "--actor 只对会写 history"),
+    ],
+)
+def test_modifier_conflict_rejects_misplaced_flags(kwargs, expect):
+    """AC-1/AC-2/AC-3：给了但当前动作用不上 → 文案点名该参数（且只点该参数）。"""
+    message = M._modifier_conflict(_namespace(**kwargs))
+    assert message is not None
+    assert expect in message
+    assert "按完整命令核对一次再重跑" in message
+    assert _flag_of(expect) in message
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--record", "a.joblib", "--strategy", "etf_bottom"],
+        ["--list", "--target", "sha256:deadbeef"],
+        ["--show", "--actor", "bob"],
+        ["--record", "a.joblib", "--target", "sha256:deadbeef"],
+        ["--target", "sha256:deadbeef"],
+        ["--actor", "bob"],
+    ],
+)
+def test_main_rejects_misplaced_modifiers(monkeypatch, capsys, argv):
+    """AC-1/AC-2/AC-3：`main()` 在 `_command` 之前拦下，命令零副作用。"""
+
+    def _boom(args):
+        raise AssertionError("用法错误不该走到 _command")
+
+    monkeypatch.setattr(M, "_command", _boom)
+
+    assert M.main(argv) == 2
+    err = capsys.readouterr().err
+    assert "按完整命令核对一次再重跑" in err
+    for flag in ("--target", "--actor", "--strategy"):
+        if flag in argv:
+            assert f"收到 {flag}" in err
+
+
+def test_parser_omits_actor_unless_given():
+    """AC-6：`--actor` 用 SUPPRESS —— 没给就没有键，给了才有（可区分）。"""
+    plain = vars(M._build_parser().parse_args(["--list"]))
+    assert "actor" not in plain
+
+    explicit = vars(M._build_parser().parse_args(["--list", "--actor", "bob"]))
+    assert explicit["actor"] == "bob"
+
+
+@pytest.mark.parametrize(
+    "overrides, expect",
+    [
+        ({}, "operator"),
+        ({"actor": "bob"}, "bob"),
+    ],
+)
+def test_command_passes_effective_actor(monkeypatch, capsys, overrides, expect):
+    """AC-5：生效值不变 —— 没给仍是 operator，给了用给的值。"""
+    seen: dict = {}
+
+    def _fake_approve(aid=None, actor="operator", strategy_id=None, **kwargs):
+        seen["actor"] = actor
+        seen["aid"] = aid
+        return {"approved": aid, "previous": None, "strategy_id": strategy_id}
+
+    monkeypatch.setattr(M.reg, "approve", _fake_approve)
+
+    assert M._command(_namespace(approve="sha256:deadbeef", **overrides)) == 0
+    assert seen["actor"] == expect
+    assert seen["aid"] == "sha256:deadbeef"
