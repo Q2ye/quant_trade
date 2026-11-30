@@ -44,7 +44,7 @@ def _namespace(**overrides):
     [
         ("SECONDS_NOT_NUMBER", "不是数字（秒）"),
         ("SECONDS_NOT_FINITE", "必须是有限数字（秒）"),
-        ("SECONDS_OUT_OF_RANGE", "--wait-replace 取值区间 0~60 秒"),
+        ("SECONDS_OUT_OF_RANGE", "取值区间 0~60 秒"),
         ("SECONDS_OVERFLOW", "取值区间 0~60 秒，收到超出浮点范围的整数"),
     ],
 )
@@ -109,6 +109,60 @@ def test_value_message_wraps_the_shared_problem():
     )
 
 
+def test_runtime_message_mentions_switch_exactly_once():
+    """AC-3/AC-4：运行期包装句里开关名恰出现一次（T4-6.4.40 的核心缺陷）。
+
+    改前越界分支是 `--wait-replace 取值非法（--wait-replace 取值区间 …）`：常量自带
+    前缀，包装句再加一层。这条用例把「常量不带开关名」钉死。
+    """
+    for value in (61.0, 10**309):
+        msg = reg._wait_replace_value_message(
+            _namespace(**{reg.WAIT_REPLACE_DEST: value})
+        )
+
+        assert msg is not None
+        assert msg.count("--wait-replace") == 1, msg
+
+
+@pytest.mark.parametrize("value", [-1, 61.0, 10**309])
+def test_out_of_range_problem_carries_no_switch_prefix(value):
+    """AC-2/AC-4：`_seconds_problem` 只给裸句，开关名交给两处入口各自加。"""
+    problem = reg._seconds_problem(value)
+
+    assert problem is not None
+    assert problem.startswith(reg.SECONDS_OUT_OF_RANGE)
+    assert "--wait-replace" not in problem
+
+
+def test_cli_defers_switch_name_to_argparse(capsys):
+    """AC-5/AC-6：CLI 路径的开关名由 argparse 加，`_seconds_arg` 自己不加。"""
+    with pytest.raises(argparse.ArgumentTypeError) as ei:
+        reg._seconds_arg("61")
+
+    assert str(ei.value) == f"{reg.SECONDS_OUT_OF_RANGE}，收到 61.0"
+    assert "--wait-replace" not in str(ei.value)
+
+    with pytest.raises(SystemExit) as exit_info:
+        reg._build_parser().parse_args(["--list", "--wait-replace", "61"])
+
+    assert exit_info.value.code == 2
+    err = capsys.readouterr().err
+    # 只看 error 那一行：usage 摘要里本来就有 `[--wait-replace SECONDS]`。
+    error_line = err.rstrip().splitlines()[-1]
+    assert "argument --wait-replace: " in error_line
+    assert error_line.count("--wait-replace") == 1, error_line
+
+
+def test_both_out_of_range_branches_share_style():
+    """AC-1：区间越界与浮点溢出两个分支都以同一句「取值区间 0~60 秒」开头。"""
+    out_of_range = reg._seconds_problem(61.0)
+    overflow = reg._seconds_problem(10**309)
+
+    assert out_of_range is not None and overflow is not None
+    assert out_of_range.startswith(reg.SECONDS_OUT_OF_RANGE)
+    assert overflow.startswith(reg.SECONDS_OUT_OF_RANGE)
+
+
 def test_prefix_literals_appear_exactly_once_in_source():
     """AC-7：AST 守卫 —— 四个前缀字面量在源码里各出现 1 次且是模块级常量赋值。
 
@@ -117,7 +171,7 @@ def test_prefix_literals_appear_exactly_once_in_source():
     expected = {
         "SECONDS_NOT_NUMBER": "不是数字（秒）",
         "SECONDS_NOT_FINITE": "必须是有限数字（秒）",
-        "SECONDS_OUT_OF_RANGE": "--wait-replace 取值区间 0~60 秒",
+        "SECONDS_OUT_OF_RANGE": "取值区间 0~60 秒",
         "SECONDS_OVERFLOW": "取值区间 0~60 秒，收到超出浮点范围的整数",
     }
     tree = ast.parse(SRC.read_text(encoding="utf-8-sig"))
@@ -147,5 +201,10 @@ def test_prefix_literals_appear_exactly_once_in_source():
         )
         # 重新内联的形态通常是 `f"{前缀}：{x}"` —— 前缀成了另一个字符串常量的**子串**，
         # 精确计数看不见它，所以这里额外禁止「别处再出现同一前缀」。
-        inlined = [v for v in literals if v != text and text in v]
+        #
+        # 例外：另一个常量的**完整值**里含本常量（T4-6.4.40 起 `SECONDS_OUT_OF_RANGE`
+        # 是 `SECONDS_OVERFLOW` 的前缀，这是设计上刻意的共享措辞，不是内联）。
+        inlined = [
+            v for v in literals if v != text and text in v and v not in expected.values()
+        ]
         assert inlined == [], f"{name} 的文案被内联到了别处：{inlined}"

@@ -145,9 +145,14 @@ def _lock_timeout_hint(exc: Exception) -> str:
 # （`_seconds_problem`，拿已解析的数值）。两处各自写字面量时，加个前缀/换个标点就会
 # 悄悄变成两套措辞——T4-6.4.10 修过一次同类漂移。故抽成常量，并由
 # `tests/scripts/test_ops_model_registry_seconds_msgs.py` 的 AST 守卫锁死「各出现 1 次」。
+#
+# 常量里**不带开关名**（T4-6.4.40）：开关名由两处入口各自加一次——
+#   CLI：argparse 自动前缀 `argument --wait-replace:`；
+#   运行期：`_wait_replace_value_message` 的包装句 `--wait-replace 取值非法（…）`。
+# 常量自己再带一份前缀，运行期就会出现 `--wait-replace 取值非法（--wait-replace …）`。
 SECONDS_NOT_NUMBER = "不是数字（秒）"
 SECONDS_NOT_FINITE = "必须是有限数字（秒）"
-SECONDS_OUT_OF_RANGE = "--wait-replace 取值区间 0~60 秒"
+SECONDS_OUT_OF_RANGE = "取值区间 0~60 秒"
 SECONDS_OVERFLOW = "取值区间 0~60 秒，收到超出浮点范围的整数"
 
 
