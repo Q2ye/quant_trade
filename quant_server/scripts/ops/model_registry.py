@@ -69,7 +69,24 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--quarantine",
         action="store_true",
-        help="把读不出来的注册表改名隔离（.corrupt-<时间戳>），之后可重新 record/approve",
+        help=(
+            "把读不出来的注册表改名隔离（.corrupt-<时间戳>，同秒冲突自动加 -2/-3…），"
+            "之后可重新 record/approve"
+        ),
+    )
+    ap.add_argument(
+        "--prune-quarantine",
+        action="store_true",
+        help="清理旧的隔离备份，只保留最新 --keep 份（唯一的删除入口，需显式调用）",
+    )
+    ap.add_argument(
+        "--keep",
+        metavar="N",
+        type=_keep_arg,
+        default=None,
+        help=(
+            f"配合 --prune-quarantine：保留最新 N 份备份（默认 {reg.QUARANTINE_KEEP_DEFAULT}）"
+        ),
     )
     ap.add_argument("--actor", default="operator", help="操作人（写入 history）")
     ap.add_argument(
@@ -79,7 +96,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "放宽「替换注册表」的重试预算（秒，0~60；默认用库内 1s）。"
-            "仅 --record/--approve/--rollback 生效，本 CLI 的等锁上限会同步放宽。"
+            "对 --record/--approve/--rollback 生效（等锁上限同步放宽），"
+            "也作用于 --quarantine 的改名重试。"
             "长预算会按住写锁同样久：服务端正在写时不要用。"
         ),
     )
@@ -122,6 +140,23 @@ def _seconds_arg(text: str) -> float:
         raise argparse.ArgumentTypeError(
             f"--wait-replace 取值区间 0~60 秒，收到 {text!r}"
         )
+    return value
+
+
+def _keep_arg(text: str) -> int:
+    """`--keep` 的入参校验（T4-6.4.7）。
+
+    只接受 >= 1 的整数：`0`/负数会让 `prune_quarantine` 删掉全部备份——这是本 CLI 唯一的
+    破坏性动作，误敲 `--keep 0` 不该被默默执行。上限 10000 只是防手滑多敲几个零。
+    """
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"不是整数：{text!r}") from exc
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"--keep 至少为 1，收到 {text!r}")
+    if value > 10000:
+        raise argparse.ArgumentTypeError(f"--keep 过大（上限 10000），收到 {text!r}")
     return value
 
 
@@ -170,10 +205,31 @@ def _write_kwargs(args: argparse.Namespace) -> dict:
 def _command(args: argparse.Namespace) -> int:
     path = reg.registry_path()
     extra = _write_kwargs(args)
+    if args.prune_quarantine:
+        keep = args.keep if args.keep is not None else reg.QUARANTINE_KEEP_DEFAULT
+        # 先报「要保留几份、原有几份」，再执行——删除动作要留下可复查的痕迹。
+        existing = reg.quarantine_backups()
+        print(f"隔离备份共 {len(existing)} 份，保留最新 {keep} 份")
+        removed = reg.prune_quarantine(keep=keep)
+        for backup in removed:
+            print(f"  已删除 {backup.name}")
+        print(f"已清理 {len(removed)} 份，剩余 {len(existing) - len(removed)} 份")
+        return 0
     if args.quarantine:
-        target = reg.quarantine()
+        retry = getattr(args, "wait_replace", None)
+        target = (
+            reg.quarantine()
+            if retry is None
+            else reg.quarantine(retry_seconds=retry)
+        )
         print(f"已隔离到：{target}")
         print("原路径已空出；可重新 --record 登记，或把备份文件人工改回后排查损坏原因。")
+        backups = reg.quarantine_backups()
+        if len(backups) > reg.QUARANTINE_WARN_COUNT:
+            print(
+                f"提示：隔离备份已累积 {len(backups)} 份，可清理："
+                f"--prune-quarantine --keep {reg.QUARANTINE_KEEP_DEFAULT}"
+            )
         return 0
     if args.record:
         entry = reg.record(Path(args.record), **extra)
@@ -221,6 +277,34 @@ def _command(args: argparse.Namespace) -> int:
 
 
 _WRITE_ATTRS = ("record", "approve", "rollback")
+_ACTION_ATTRS = ("list", "show", *_WRITE_ATTRS, "quarantine", "prune_quarantine")
+_ACTION_FLAGS = {
+    "list": "--list",
+    "show": "--show",
+    "record": "--record",
+    "approve": "--approve",
+    "rollback": "--rollback",
+    "quarantine": "--quarantine",
+    "prune_quarantine": "--prune-quarantine",
+}
+
+
+def _usage_conflict(args: argparse.Namespace) -> str | None:
+    """用法层互斥检查（T4-6.4.7）。
+
+    为什么要把「一次只做一件事」显式拦住：`_command` 是按固定顺序 if-return 的，多个动作同时
+    给出时**只有排在前面的那个生效**，后面的被静默丢弃。`--quarantine --prune-quarantine`
+    这类组合尤其危险——人以为先隔离再清理，实际只隔离了，备份一份没删（或反过来）。
+    """
+    chosen = [attr for attr in _ACTION_ATTRS if getattr(args, attr, None)]
+    if len(chosen) > 1:
+        flags = "、".join(_ACTION_FLAGS[attr] for attr in chosen)
+        return f"一次只能做一件事，收到：{flags}"
+    if getattr(args, "keep", None) is not None and not args.prune_quarantine:
+        return "--keep 只能配合 --prune-quarantine 使用"
+    if args.prune_quarantine and getattr(args, "wait_replace", None) is not None:
+        return "--wait-replace 对 --prune-quarantine 无意义（清理备份不涉及注册表替换）"
+    return None
 
 
 def _is_write_op(args: argparse.Namespace) -> bool:
@@ -230,14 +314,12 @@ def _is_write_op(args: argparse.Namespace) -> bool:
 
 def main() -> int:
     args = _build_parser().parse_args()
-    # `--wait-replace` 只对写操作有意义；`--quarantine` 是纯改名，静默忽略会让人以为
-    # 「隔离也放宽了预算」，直接在用法层拒绝（T4-6.4.5 评审 S4）。
-    if args.quarantine and getattr(args, "wait_replace", None) is not None:
-        print(
-            "--wait-replace 只能配合 --record/--approve/--rollback 使用"
-            "（--quarantine 只改名、不涉及替换重试）",
-            file=sys.stderr,
-        )
+    # T4-6.4.7：`--quarantine` 现在也重试（读者持句柄时改名会失败），故 `--wait-replace`
+    # 对它**有意义**——T4-6.4.5 的「拒绝组合」理由已不成立，改为透传预算。
+    # 真正的用法错误是「多个动作混用」与「--keep 离开 --prune-quarantine」。
+    conflict = _usage_conflict(args)
+    if conflict:
+        print(conflict, file=sys.stderr)
         return 2
     try:
         return _command(args)

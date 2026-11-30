@@ -299,14 +299,18 @@ def test_wait_replace_widens_for_approve_and_rollback(tmp_path, monkeypatch, op)
     assert captured["timeout"] == max(M.reg.DEFAULT_LOCK_TIMEOUT, 16.0)
 
 
-def test_quarantine_rejects_wait_replace(tmp_path, monkeypatch, capsys):
-    """评审 S4：`--quarantine` 是纯改名，与 `--wait-replace` 同用属于用法错误 → exit 2。"""
+def test_quarantine_passes_wait_replace_to_retry(tmp_path, monkeypatch, capsys):
+    """T4-6.4.7：`--quarantine --wait-replace 5` 现在**合法**，预算透传给改名重试。
+
+    T4-6.4.5 曾拒绝这个组合，理由是「隔离只改名、不涉及替换重试」；T4-6.4.7 给改名加了
+    重试后该理由不再成立，故本用例由「拒绝」翻转而来（原 `test_quarantine_rejects_wait_replace`）。
+    """
     path = tmp_path / "model_registry.json"
     monkeypatch.setattr(M.reg, "registry_path", lambda base=None: path)
-    called = {"n": 0}
+    seen = {}
 
-    def fake_quarantine(base=None, now=None):
-        called["n"] += 1
+    def fake_quarantine(base=None, now=None, retry_seconds=None):
+        seen["retry_seconds"] = retry_seconds
         return path.with_name(path.name + ".corrupt-x")
 
     monkeypatch.setattr(M.reg, "quarantine", fake_quarantine)
@@ -314,10 +318,118 @@ def test_quarantine_rejects_wait_replace(tmp_path, monkeypatch, capsys):
         sys, "argv", ["model_registry.py", "--quarantine", "--wait-replace", "5"]
     )
 
+    assert M.main() == 0
+    assert seen["retry_seconds"] == 5.0
+    out = capsys.readouterr().out
+    assert "已隔离到" in out
+
+
+def test_quarantine_without_wait_replace_keeps_default_budget(
+    tmp_path, monkeypatch, capsys
+):
+    """T4-6.4.7 附带：不传 `--wait-replace` 时调用形状不变（只用 `reg.quarantine()`）。"""
+    path = tmp_path / "model_registry.json"
+    monkeypatch.setattr(M.reg, "registry_path", lambda base=None: path)
+    seen = {}
+
+    def fake_quarantine(*args, **kwargs):
+        seen["args"] = args
+        seen["kwargs"] = kwargs
+        return path.with_name(path.name + ".corrupt-x")
+
+    monkeypatch.setattr(M.reg, "quarantine", fake_quarantine)
+    monkeypatch.setattr(sys, "argv", ["model_registry.py", "--quarantine"])
+
+    assert M.main() == 0
+    assert seen == {"args": (), "kwargs": {}}
+
+
+def test_prune_quarantine_reports_removed_backups(tmp_path, monkeypatch, capsys):
+    """AC-6：`--prune-quarantine --keep 2` → exit 0，打印删除明细与剩余份数。"""
+    path = tmp_path / "model_registry.json"
+    monkeypatch.setattr(M.reg, "registry_path", lambda base=None: path)
+    backups = [path.with_name(f"{path.name}.corrupt-2026010{i}-000000") for i in range(1, 5)]
+    for backup in backups:
+        backup.write_text("x", encoding="utf-8")
+    seen = {}
+
+    def fake_prune(base=None, *, keep=10):
+        seen["keep"] = keep
+        return backups[:2]
+
+    monkeypatch.setattr(M.reg, "prune_quarantine", fake_prune)
+    monkeypatch.setattr(
+        sys, "argv", ["model_registry.py", "--prune-quarantine", "--keep", "2"]
+    )
+
+    assert M.main() == 0
+    assert seen["keep"] == 2
+    out = capsys.readouterr().out
+    assert "隔离备份共 4 份，保留最新 2 份" in out
+    assert "已删除 " + backups[0].name in out
+    assert "剩余 2 份" in out
+
+
+def test_prune_quarantine_default_keep(tmp_path, monkeypatch):
+    """AC-6 附带：不传 `--keep` 时用库内默认份数。"""
+    path = tmp_path / "model_registry.json"
+    monkeypatch.setattr(M.reg, "registry_path", lambda base=None: path)
+    seen = {}
+    monkeypatch.setattr(
+        M.reg, "prune_quarantine", lambda base=None, keep=0: seen.update(keep=keep) or []
+    )
+    monkeypatch.setattr(sys, "argv", ["model_registry.py", "--prune-quarantine"])
+
+    assert M.main() == 0
+    assert seen["keep"] == M.reg.QUARANTINE_KEEP_DEFAULT
+
+
+def test_keep_outside_prune_is_usage_error(tmp_path, monkeypatch, capsys):
+    """AC-6：`--keep` 离开 `--prune-quarantine` 属用法错误 → exit 2，不进业务流程。"""
+    monkeypatch.setattr(M.reg, "registry_path", lambda base=None: tmp_path / "r.json")
+    called = {"n": 0}
+    monkeypatch.setattr(M.reg, "load", lambda base=None: called.update(n=called["n"] + 1) or {})
+    monkeypatch.setattr(sys, "argv", ["model_registry.py", "--list", "--keep", "2"])
+
     assert M.main() == 2
-    err = capsys.readouterr().err
-    assert "只能配合" in err and "--quarantine" in err
-    assert called["n"] == 0  # 不进业务流程
+    assert "只能配合 --prune-quarantine" in capsys.readouterr().err
+    assert called["n"] == 0
+
+
+def test_prune_rejects_keep_zero_and_bad_values(tmp_path, monkeypatch, capsys):
+    """AC-6：`--keep 0` / 负数 / 非整数 → argparse 用法错误（exit 2）。"""
+    monkeypatch.setattr(M.reg, "registry_path", lambda base=None: tmp_path / "r.json")
+    for bad in ("0", "-1", "abc", "2.5"):
+        monkeypatch.setattr(
+            sys, "argv", ["model_registry.py", "--prune-quarantine", "--keep", bad]
+        )
+        with pytest.raises(SystemExit) as ei:
+            M.main()
+        assert ei.value.code == 2, bad
+        assert "--keep" in capsys.readouterr().err
+
+
+def test_prune_conflicts_with_other_actions(tmp_path, monkeypatch, capsys):
+    """AC-6：`--prune-quarantine` 与 `--record/--quarantine/--list/--show` 互斥 → exit 2。"""
+    monkeypatch.setattr(M.reg, "registry_path", lambda base=None: tmp_path / "r.json")
+    artifact = tmp_path / "a.joblib"
+    artifact.write_bytes(b"x")
+    cases = [
+        ["--list"],
+        ["--show"],
+        ["--quarantine"],
+        ["--rollback"],
+        ["--record", str(artifact)],
+    ]
+    for other in cases:
+        monkeypatch.setattr(
+            sys, "argv", ["model_registry.py", "--prune-quarantine", *other]
+        )
+        assert M.main() == 2, other
+        err = capsys.readouterr().err
+        assert "一次只能做一件事" in err and other[0] in err
+    # 盘面未被触碰：工件旁边的注册表从未被创建
+    assert not (tmp_path / "r.json").exists()
 
 
 def test_read_permission_error_is_not_reported_as_replace(tmp_path, monkeypatch, capsys):

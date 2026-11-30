@@ -27,6 +27,7 @@ import json
 import logging
 import math
 import os
+import re
 import time
 from contextlib import contextmanager
 from datetime import datetime
@@ -54,6 +55,13 @@ REPLACE_RETRY_SECONDS = 1.0
 REPLACE_POLL_SECONDS = 0.02
 # T4-6.4.4：坏档隔离的后缀。`quarantine()` 只做重命名（`.corrupt-<ts>`），不删除、不改内容。
 CORRUPT_SUFFIX = ".corrupt-"
+# T4-6.4.7：同一秒内多次隔离时，备份名按 `-2` / `-3` … 序号避让；上限只为「不无限探名」，
+# 现实里同秒 99 次隔离不会发生。全部占满时宁可报错也不覆盖任何既有备份。
+MAX_QUARANTINE_SEQUENCE = 99
+# 备份份数超过这个数就在隔离成功后追加一条 WARNING（只提醒，**不删**）。
+QUARANTINE_WARN_COUNT = 5
+# `prune_quarantine` 的默认保留份数（显式命令才删，库层绝不隐式清理）。
+QUARANTINE_KEEP_DEFAULT = 10
 
 
 class RegistryLockTimeout(RuntimeError):
@@ -421,21 +429,170 @@ def load_for_write(base: Optional[Path] = None) -> Dict[str, Any]:
     return _read_registry(registry_path(base))
 
 
+def _quarantine_target(path: Path, stamp: str) -> Path:
+    """选一个**不存在**的隔离目标名：`<name>.corrupt-<stamp>`，占用则 `-2`/`-3` …
+
+    为什么不用固定名（T4-6.4.7）：时间戳只到秒，同一秒内两次隔离会撞名；撞名时宁可报错也
+    不能覆盖——但「报错让人干等一秒」在救援路径上是多余摩擦。序号避让让同秒多次隔离都能落地，
+    且单进程内不会覆盖既有备份（`exists()` 预检；外部进程恰好同时创建同名目标的极窄窗口见
+    T4-6.4.14）。名字以时间戳定宽开头、序号按**数值**排序（见 `_quarantine_sort_key`）——
+    **不是**字典序：`-10` 的字典序在 `-2` 之前。
+    """
+    base_name = f"{path.name}{CORRUPT_SUFFIX}{stamp}"
+    for seq in range(1, MAX_QUARANTINE_SEQUENCE + 1):
+        candidate = path.with_name(base_name if seq == 1 else f"{base_name}-{seq}")
+        if not candidate.exists():
+            return candidate
+    raise RegistryCorrupt(
+        path,
+        f"隔离目标序号已用尽（{MAX_QUARANTINE_SEQUENCE} 个），请先清理 {base_name}* 备份",
+    )
+
+
+def _rename_with_retry(
+    src: Path, dst: Path, *, retry_seconds: Optional[float] = None
+) -> None:
+    """`os.replace(src, dst)`（同卷改名），对读者持句柄导致的 PermissionError 在预算内重试。
+
+    为什么不复用 `_replace_with_retry`（T4-6.4.7）：那个函数的语义是「用 tmp 覆盖目标」，
+    失败文案讲「临时文件保留在 …，目标 … 未改动」——隔离场景里所谓的「tmp」其实是**源注册表**
+    本身，照那条提示运维会去改名一个不存在的 tmp。这里保留源文件的语义，独立一个最小循环。
+
+    `retry_seconds=None` → `REPLACE_RETRY_SECONDS`；非法值抛 `ValueError`（在改名之前）。
+    只重试 `PermissionError`：`FileNotFoundError` 等是真错，立刻抛。预算用
+    `time.monotonic()`（不读墙钟，与 `_replace_with_retry` 同口径）。
+    """
+    budget = (
+        REPLACE_RETRY_SECONDS
+        if retry_seconds is None
+        else _checked_retry_seconds(retry_seconds)
+    )
+    deadline = time.monotonic() + budget
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(REPLACE_POLL_SECONDS)
+
+
+_QUARANTINE_NAME_RE = re.compile(r"^(\d{8}-\d{6})(?:-(\d+))?$")
+
+
+def _quarantine_sort_key(path: Path) -> Tuple[int, str, int]:
+    """把备份名解析成可排序的 `(是否无法解析, 时间戳, 序号)`。
+
+    为什么不能直接用字符串序（评审 M1 实测）：`-10` 的字典序在 `-2` **之前**，同秒 ≥10 份时
+    `prune_quarantine` 会把较新的第 10 份当「最旧」删掉、反而留下较旧的第 2 份。故必须把序号
+    当数字比较。解析不出来的名字（人工放置的同前缀文件）排到**最后**——即视为「最新」而保留，
+    宁可少删也不误删。
+    """
+    suffix = path.name.split(CORRUPT_SUFFIX, 1)[-1]
+    match = _QUARANTINE_NAME_RE.match(suffix)
+    if match is None:
+        return (1, suffix, 0)
+    return (0, match.group(1), int(match.group(2) or 1))
+
+
+def _quarantine_backups(base: Optional[Path] = None) -> List[Path]:
+    """目录内**本模块生成**的隔离备份，按 `(时间戳, 序号)` 升序（= 从旧到新）。
+
+    只认 `<注册表名>.corrupt-<YYYYmmdd-HHMMSS>[-N]` 这一种命名：同前缀的其它名字（例如人工
+    放的 `<名>.corrupt-notes.txt`）**不算备份**——既不计数、也不会被轮转删除。宁可少删。
+    """
+    path = registry_path(base)
+    candidates = path.parent.glob(f"{path.name}{CORRUPT_SUFFIX}*")
+    return sorted(
+        (
+            item
+            for item in candidates
+            if _QUARANTINE_NAME_RE.match(
+                item.name.split(CORRUPT_SUFFIX, 1)[-1]
+            )
+        ),
+        key=_quarantine_sort_key,
+    )
+
+
+def quarantine_backups(base: Optional[Path] = None) -> List[Path]:
+    """隔离备份列表（公开只读入口，供 CLI/巡检使用；语义同 `_quarantine_backups`）。
+
+    为什么要有公开版本：CLI 与巡检脚本应只依赖库层**公开**入口（01 约束「CLI 只调库层公开
+    入口」），直接调私有函数会让重命名私有函数变成静默破坏。
+    """
+    return _quarantine_backups(base)
+
+
+def _warn_if_many_backups(base: Optional[Path] = None) -> None:
+    """备份过多时提醒运维清理（**只提醒，不删**）。"""
+    backups = _quarantine_backups(base)
+    if len(backups) > QUARANTINE_WARN_COUNT:
+        logger.warning(
+            "隔离备份已累积 %d 份（阈值 %d），最早的是 %s。清理："
+            "python quant_server/scripts/ops/model_registry.py --prune-quarantine --keep %d",
+            len(backups),
+            QUARANTINE_WARN_COUNT,
+            backups[0].name,
+            QUARANTINE_KEEP_DEFAULT,
+        )
+
+
+def prune_quarantine(
+    base: Optional[Path] = None, *, keep: int = QUARANTINE_KEEP_DEFAULT
+) -> List[Path]:
+    """保留最新 `keep` 份隔离备份、删除更旧的，返回**实际删除**的路径列表。
+
+    这是本模块唯一的破坏性入口，必须由人显式调用（`quarantine()` 绝不隐式清理，因为坏档
+    可能含可抢救的 `history`）。只匹配 `<注册表名>.corrupt-*`：注册表本体、`.json.tmp` 与
+    同目录其它文件都不在匹配范围内。
+
+    排序用**名字**而不是 mtime：时间戳定宽且单调，复制/解压都不会错序；mtime 会。
+    单个删除失败（读者占用）只打 WARNING 并继续——清理是批量运维动作，不该被一份备份卡住。
+    """
+    if isinstance(keep, bool) or not isinstance(keep, int) or keep < 1:
+        raise ValueError(f"保留份数必须是 >= 1 的整数，收到 {keep!r}")
+    backups = _quarantine_backups(base)
+    doomed = backups[: max(0, len(backups) - keep)]
+    removed: List[Path] = []
+    for backup in doomed:
+        try:
+            backup.unlink()
+        except OSError as exc:
+            logger.warning("隔离备份删除失败（已跳过）：%s：%s", backup, exc)
+            continue
+        removed.append(backup)
+    if removed:
+        logger.info("已清理 %d 份隔离备份（保留最新 %d 份）", len(removed), keep)
+    return removed
+
+
 def quarantine(
-    base: Optional[Path] = None, *, now: Optional[datetime] = None
+    base: Optional[Path] = None,
+    *,
+    now: Optional[datetime] = None,
+    retry_seconds: Optional[float] = None,
 ) -> Path:
-    """把读不出来的注册表改名隔离（`model_registry.json.corrupt-<ts>`）并返回新路径。
+    """把读不出来的注册表改名隔离（`model_registry.json.corrupt-<ts>[-N]`）并返回新路径。
 
     只重命名、不删除、不改内容：坏档可能含可抢救的 `history`，是否需要抢救由人判断。
-    目标已存在则报错（不覆盖），源文件不存在也报错（避免误建空备份）。
+    源文件不存在也报错（避免误建空备份）；目标名冲突时按序号避让，**单进程内不会覆盖**
+    既有备份（`exists()` 预检 + 逐候选；外部进程恰好同时创建同名目标的窗口见 T4-6.4.14）。
+
+    改名会重试（T4-6.4.7 ①）：Windows 上读者（`load`/杀软/外部工具）持有句柄时改名会立刻
+    `PermissionError`，而读者窗口通常是毫秒到秒级——`retry_seconds` 预算内重试即可越过。
+    预算耗尽仍失败则抛 `RegistryCorrupt`（保留原始 `PermissionError` 文本作原因），
+    让运维明确知道「文件没动，可以稍后再试」。
     """
     path = registry_path(base)
     if not path.exists():
         raise RegistryCorrupt(path, "注册表不存在，无需隔离")
+    # 预算先校验：非法值必须在动盘之前失败（与 record/approve/rollback 同口径）。
+    if retry_seconds is not None:
+        _checked_retry_seconds(retry_seconds)
     stamp = (now or datetime.now()).strftime("%Y%m%d-%H%M%S")
-    target = path.with_name(f"{path.name}{CORRUPT_SUFFIX}{stamp}")
-    if target.exists():
-        raise RegistryCorrupt(path, f"隔离目标已存在（不覆盖）: {target}")
+    target = _quarantine_target(path, stamp)
     try:
         _read_registry(path)
     except RegistryCorrupt:
@@ -446,10 +603,11 @@ def quarantine(
             path,
         )
     try:
-        os.replace(path, target)
+        _rename_with_retry(path, target, retry_seconds=retry_seconds)
     except OSError as exc:
         raise RegistryCorrupt(path, f"隔离重命名失败（目标 {target}）: {exc}") from exc
     logger.warning("模型注册表已隔离到 %s（原路径已空出，可重新 record/approve）", target)
+    _warn_if_many_backups(base)
     return target
 
 

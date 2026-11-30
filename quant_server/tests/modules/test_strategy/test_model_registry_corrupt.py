@@ -233,8 +233,15 @@ def test_record_succeeds_after_quarantine(tmp_path):
     assert data["history"] == [] and data["approved"] is None
 
 
-def test_quarantine_refuses_existing_target(tmp_path):
-    """AC-7：同名隔离文件已存在时报错，且两份文件都不动（不覆盖）。"""
+def test_quarantine_avoids_existing_target_by_sequence(tmp_path):
+    """AC-7：同名隔离文件已存在时按序号避让（`-2`），两份文件都不动（不覆盖）。
+
+    T4-6.4.7 语义升级：此用例原名 `test_quarantine_refuses_existing_target`，断言「同秒第二次
+    隔离必须报错」。实际上「拒绝覆盖」与「必须失败」不是一回事——时间戳只到秒，救援路径上让
+    运维干等一秒是多余摩擦；改为序号避让后仍满足「永不覆盖」，且同秒多次隔离都能落地。
+    「序号全占满时仍然拒绝」由 `test_model_registry_quarantine.py::
+    test_sequence_exhausted_raises_and_keeps_everything` 锁住。
+    """
     path = _corrupt(tmp_path)
     before = _read_bytes(path)
 
@@ -243,12 +250,12 @@ def test_quarantine_refuses_existing_target(tmp_path):
     existing.write_text("older corrupt copy", encoding="utf-8")
     kept = _read_bytes(existing)
 
-    with pytest.raises(reg.RegistryCorrupt) as ei:
-        reg.quarantine(base=tmp_path, now=stamp)
+    target = reg.quarantine(base=tmp_path, now=stamp)
 
-    assert "隔离目标已存在" in ei.value.reason
-    assert _read_bytes(path) == before
+    assert target.name == f"{path.name}{reg.CORRUPT_SUFFIX}20261130-024500-2"
+    assert _read_bytes(target) == before
     assert _read_bytes(existing) == kept
+    assert not path.exists()
 
 
 def test_quarantine_refuses_missing_registry(tmp_path):
