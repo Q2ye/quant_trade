@@ -76,6 +76,30 @@ def test_record_explicit_timeout_not_widened(tmp_path, monkeypatch):
     assert seen == [3.0]
 
 
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        ({}, 11.0),
+        ({"retry_seconds": 1.5}, 11.5),
+        ({"timeout": 3.0}, 3.0),
+    ],
+)
+def test_non_cli_callers_get_budget_aware_lock_wait(
+    tmp_path, monkeypatch, kwargs, expected
+):
+    """AC-6（T4-6.4.10）：非 CLI 调用方也能容纳一个完整的替换预算。
+
+    台账 ③ 曾怀疑「库层不替调用方组合预算与等锁上限」；T4-6.4.6 之后三入口都改成了
+    `registry_lock(base, _lock_wait_limit(timeout, retry_seconds))`，本用例把它锁住：
+    `training_service.py` 那种「只给路径 + meta」的调用拿到的是 **11.0s**（默认 10 + 默认预算 1），
+    而不是 10.0s——否则第 2 个失败写者就会撞 `RegistryLockTimeout` 而不是原始 `PermissionError`。
+    """
+    seen: list = []
+    _spy_lock(monkeypatch, seen)
+    reg.record(_artifact(tmp_path), base=tmp_path, **kwargs)
+    assert seen == [expected]
+
+
 def test_invalid_budget_fails_before_taking_lock(tmp_path, monkeypatch):
     """AC-4：非法预算在取锁**之前**抛 ValueError（不占锁、不写盘、不留 tmp）。"""
 

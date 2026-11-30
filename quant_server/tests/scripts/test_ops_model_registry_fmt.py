@@ -6,6 +6,7 @@
 """
 
 import argparse
+import ast
 import importlib.util
 import json
 import sys
@@ -198,8 +199,21 @@ def test_wait_replace_rejects_out_of_range(bad, monkeypatch, capsys):
     assert "--wait-replace" in capsys.readouterr().err
 
 
-def test_wait_replace_widens_only_when_given(tmp_path, monkeypatch):
-    """AC-8：传 15 → retry_seconds=15 且等锁上限同步放宽到 16（> DEFAULT_LOCK_TIMEOUT）。"""
+@pytest.mark.parametrize(
+    "wait, expected_timeout",
+    [
+        (5, 10.0),  # 5 + 1 = 6 < DEFAULT(10) → max 分支取 DEFAULT
+        (15, 16.0),  # 15 + 1 = 16 > DEFAULT(10) → 取预算 + 1
+    ],
+)
+def test_wait_replace_widens_lock_wait_by_budget(
+    tmp_path, monkeypatch, wait, expected_timeout
+):
+    """AC-3：`--record --wait-replace N` → retry_seconds=N，等锁上限 `max(DEFAULT, N+1)`。
+
+    两个分支都要覆盖（评审 M1）：只跑 15 时 `max(...)` 恒取 `N+1`，
+    把 `max` 删掉（`timeout = retry + 1.0`）也全绿 —— 用例等于没守住公式。
+    """
     path = tmp_path / "model_registry.json"
     monkeypatch.setattr(M.reg, "registry_path", lambda base=None: path)
     captured = {}
@@ -210,13 +224,17 @@ def test_wait_replace_widens_only_when_given(tmp_path, monkeypatch):
 
     monkeypatch.setattr(M.reg, "record", fake_record)
     monkeypatch.setattr(
-        sys, "argv", ["model_registry.py", "--record", "a.joblib", "--wait-replace", "15"]
+        sys,
+        "argv",
+        ["model_registry.py", "--record", "a.joblib", "--wait-replace", str(wait)],
     )
 
     assert M.main() == 0
-    assert captured["retry_seconds"] == 15.0
-    assert captured["timeout"] == max(M.reg.DEFAULT_LOCK_TIMEOUT, 16.0)
-    assert captured["timeout"] > M.reg.DEFAULT_LOCK_TIMEOUT
+    assert captured["retry_seconds"] == float(wait)
+    assert captured["timeout"] == expected_timeout
+    assert M._write_kwargs(
+        argparse.Namespace(**{M.WAIT_REPLACE_DEST: wait})
+    ) == {"timeout": expected_timeout, "retry_seconds": float(wait)}
 
 
 def test_no_wait_replace_keeps_old_behaviour(tmp_path, monkeypatch):
@@ -432,6 +450,28 @@ def test_prune_conflicts_with_other_actions(tmp_path, monkeypatch, capsys):
     assert not (tmp_path / "r.json").exists()
 
 
+def test_prune_keeps_its_own_wait_replace_message(tmp_path, monkeypatch, capsys):
+    """02 兼容性②：`--prune-quarantine --wait-replace` 仍走「对它无意义」的既有文案。
+
+    评审 M2：新加的只读分支若被前移到 `chosen` 判定之前，prune+wait 的文案会被
+    悄悄换成「--wait-replace 只能配合 …」，而旧用例（互斥表里没有 wait）照样全绿。
+    """
+    monkeypatch.setattr(M.reg, "registry_path", lambda base=None: tmp_path / "r.json")
+    cases = [
+        ["--prune-quarantine", "--wait-replace", "5"],
+        ["--prune-quarantine", "--list", "--wait-replace", "5"],
+    ]
+    for argv in cases:
+        monkeypatch.setattr(sys, "argv", ["model_registry.py", *argv])
+        assert M.main() == 2, argv
+        err = capsys.readouterr().err
+        # prune+wait 两种形态都必须是**互斥/无意义**这条，不是只读动作那条
+        assert "--wait-replace 对 --prune-quarantine 无意义" in err or (
+            "一次只能做一件事" in err
+        ), err
+        assert "只能配合 --record/--approve/--rollback/--quarantine 使用" not in err, err
+
+
 def test_read_permission_error_is_not_reported_as_replace(tmp_path, monkeypatch, capsys):
     """评审 S3：读路径（`--show`）的权限错误不能被说成「替换预算内未成功」。"""
     path = tmp_path / "model_registry.json"
@@ -448,3 +488,69 @@ def test_read_permission_error_is_not_reported_as_replace(tmp_path, monkeypatch,
     err = capsys.readouterr().err
     assert "权限不足" in err
     assert "预算内未成功" not in err
+
+
+# ------------------------------- --wait-replace 的适用面与 dest 名字（T4-6.4.10）
+@pytest.mark.parametrize("action", [["--list"], ["--show"], []])
+def test_wait_replace_rejected_for_read_only_actions(
+    action, tmp_path, monkeypatch, capsys
+):
+    """AC-1 / AC-2：只读动作（含无动作）给 `--wait-replace` → exit 2，且不读注册表。
+
+    改动前这类组合**静默退出 0**（开关被丢掉），运维会误以为「已放宽重试并放行」。
+    """
+    path = tmp_path / "model_registry.json"
+    monkeypatch.setattr(M.reg, "registry_path", lambda base=None: path)
+    called = {"n": 0}
+    monkeypatch.setattr(
+        M.reg, "load", lambda base=None: called.update(n=called["n"] + 1) or {}
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["model_registry.py", *action, "--wait-replace", "5"]
+    )
+
+    assert M.main() == 2
+    err = capsys.readouterr().err
+    assert "--wait-replace 只能配合 --record/--approve/--rollback/--quarantine 使用" in err
+    # 用法错误必须在读注册表之前就返回：否则 `--show` 也会打印 JSON 全文
+    assert called["n"] == 0
+
+
+def test_wait_replace_dest_is_wired_to_parser():
+    """AC-5：开关名由常量单点定义，且确实出现在 parser 的 dest 里。
+
+    `_write_kwargs` 用 `getattr(args, <名字>, None)` 取值——名字与 argparse 的 dest 漂移时，
+    取到的永远是 `None`，`--wait-replace 15` 会被静默当成「不放宽」。
+    """
+    dests = {a.dest for a in M._build_parser()._actions}
+    assert M.WAIT_REPLACE_DEST in dests
+    assert M._write_kwargs(
+        argparse.Namespace(**{M.WAIT_REPLACE_DEST: 15})
+    ) == {"timeout": max(M.reg.DEFAULT_LOCK_TIMEOUT, 16.0), "retry_seconds": 15.0}
+
+
+def test_every_getattr_args_name_exists_on_parser():
+    """AC-5：源码里所有 `getattr(args, "<字面量>", …)` 的名字都必须是 parser 的 dest。
+
+    这是「dest 改名 → `getattr` 静默退化」的回归网：把 `--wait-replace` 的 dest 改掉、
+    或某处写回裸字面量，本用例立刻红（生产代码运行时不会报错，只能靠测试兜住）。
+    """
+    tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
+    literals = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if not (isinstance(func, ast.Name) and func.id == "getattr"):
+            continue
+        if len(node.args) < 2:
+            continue
+        target, name = node.args[0], node.args[1]
+        if not (isinstance(target, ast.Name) and target.id == "args"):
+            continue
+        if isinstance(name, ast.Constant) and isinstance(name.value, str):
+            literals.add(name.value)
+    assert literals, "AST 扫描没找到任何 getattr(args, \"...\")，用例本身失效"
+    dests = {a.dest for a in M._build_parser()._actions}
+    assert literals <= dests, f"这些名字不在 parser 的 dest 里：{sorted(literals - dests)}"
+

@@ -22,6 +22,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from modules.strategy.services import model_registry as reg  # noqa: E402
 
+# `--wait-replace` 的 argparse dest（T4-6.4.10）。
+# 单点定义的理由：代码里用 `getattr(args, <名字>, None)` 取开关，argparse 的 dest 一旦
+# 改名，`getattr` 会静默拿到 `None` → 预算被无声丢弃（写者仍按 1s 重试，人却以为已放宽）。
+# 因此名字只能从这里来，并由 `test_ops_model_registry_fmt.py` 的 AST 用例断言
+# 「源码里所有 `getattr(args, "<字面量>", …)` 的名字都必须是 parser 的 dest」。
+WAIT_REPLACE_DEST = "wait_replace"
+
 
 def _best_iteration_text(entry: dict) -> str:
     """把登记条目的 `best_iteration` 转成可读文本（T4-5.1.4.1）。
@@ -90,14 +97,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--actor", default="operator", help="操作人（写入 history）")
     ap.add_argument(
-        "--wait-replace",
+        f"--{WAIT_REPLACE_DEST.replace('_', '-')}",
+        dest=WAIT_REPLACE_DEST,
         metavar="SECONDS",
         type=_seconds_arg,
         default=None,
         help=(
             "放宽「替换注册表」的重试预算（秒，0~60；默认用库内 1s）。"
             "对 --record/--approve/--rollback 生效（等锁上限同步放宽），"
-            "也作用于 --quarantine 的改名重试。"
+            "也作用于 --quarantine 的改名重试。只读动作（--list/--show）不接受该开关。"
             "长预算会按住写锁同样久：服务端正在写时不要用。"
         ),
     )
@@ -193,7 +201,7 @@ def _write_kwargs(args: argparse.Namespace) -> dict:
     传了则同时放宽「替换预算」与「本次 CLI 的等锁上限」——只放宽预算时，写者会先撞
     10s 的等锁超时，报出「另一进程正在写注册表」，而真正的原因是自己在重试替换。
     """
-    retry = getattr(args, "wait_replace", None)
+    retry = getattr(args, WAIT_REPLACE_DEST, None)
     if retry is None:
         return {}
     return {
@@ -216,7 +224,7 @@ def _command(args: argparse.Namespace) -> int:
         print(f"已清理 {len(removed)} 份，剩余 {len(existing) - len(removed)} 份")
         return 0
     if args.quarantine:
-        retry = getattr(args, "wait_replace", None)
+        retry = getattr(args, WAIT_REPLACE_DEST, None)
         target = (
             reg.quarantine()
             if retry is None
@@ -302,8 +310,17 @@ def _usage_conflict(args: argparse.Namespace) -> str | None:
         return f"一次只能做一件事，收到：{flags}"
     if getattr(args, "keep", None) is not None and not args.prune_quarantine:
         return "--keep 只能配合 --prune-quarantine 使用"
-    if args.prune_quarantine and getattr(args, "wait_replace", None) is not None:
+    if args.prune_quarantine and getattr(args, WAIT_REPLACE_DEST, None) is not None:
         return "--wait-replace 对 --prune-quarantine 无意义（清理备份不涉及注册表替换）"
+    if getattr(args, WAIT_REPLACE_DEST, None) is not None and not (
+        _is_write_op(args) or args.quarantine
+    ):
+        # T4-6.4.10：此前 `--list --wait-replace 5` 会正常退出 0（开关被静默丢掉），
+        # 运维容易误以为「已经放宽重试并放行」。只读动作没有任何重试可放宽 → 判用法错误。
+        return (
+            "--wait-replace 只能配合 --record/--approve/--rollback/--quarantine 使用"
+            "（--list/--show 不涉及注册表替换或改名，给了也不会被用到）"
+        )
     return None
 
 
