@@ -5,8 +5,19 @@
   "status": "DONE",
   "created": "2026-11-30",
   "updated": "2026-11-30",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "07d2b40"
+  ],
+  "scope": [
+    "quant_server/modules/strategy/services/model_registry.py",
+    "quant_server/tests/modules/test_strategy/test_model_registry_tmp.py",
+    "quant_server/tests/modules/test_strategy/test_model_registry.py",
+    "quant_server/tests/modules/test_strategy/test_model_registry_corrupt.py",
+    "quant_server/tests/modules/test_strategy/test_model_registry_t646.py",
+    "docs/review/18-二期可执行任务清单-2026-11.md",
+    "docs/09-交付记录/INDEX.md",
+    "docs/09-交付记录/REQ-20261130-t649-registry-tmp-unique"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-11-30 10:36",
