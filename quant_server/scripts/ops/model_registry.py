@@ -244,10 +244,18 @@ def _write_kwargs(args: argparse.Namespace) -> dict:
 
     传了则同时放宽「替换预算」与「本次 CLI 的等锁上限」——只放宽预算时，写者会先撞
     10s 的等锁超时，报出「另一进程正在写注册表」，而真正的原因是自己在重试替换。
+
+    私有契约（T4-6.4.24）：只接受**已校验**的取值。`main()` 的护栏已在 CLI 路径上生效，
+    但它是唯一把取值带进 `retry + 1.0` 的入口——直接构造 `Namespace` 调用时，非法值过去会
+    traceback（`"abc"`）或静默算出错预算（`-1`/`61`/`nan`/`inf`/`True`）。故这里再校验一次，
+    复用 `_wait_replace_value_message` 保证与 CLI 用户看到的是同一句话。
     """
     retry = getattr(args, WAIT_REPLACE_DEST, None)
     if retry is None:
         return {}
+    problem = _wait_replace_value_message(args)
+    if problem is not None:
+        raise ValueError(problem)
     return {
         "timeout": max(reg.DEFAULT_LOCK_TIMEOUT, retry + 1.0),
         "retry_seconds": retry,
