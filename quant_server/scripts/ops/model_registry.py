@@ -450,6 +450,26 @@ def _wait_replace_value_message(args: argparse.Namespace) -> str | None:
     )
 
 
+def _argv_element_message(argv: Optional[Sequence[str]]) -> Optional[str]:
+    """argv 里是否混进了非字符串元素（返回给用户看的说明，None = 没问题）。
+
+    argparse 只接受 `List[str]`：`None`/`int`/`Path`/`bytes` 这类元素会让它抛
+    `TypeError`（看起来像程序崩溃），而 `None` 甚至会被当成「没给值」静默放过。
+    这两种都不是「命令行写错」该有的表现，所以在交给 argparse 之前显式拦下。
+    """
+    if argv is None:
+        return None
+    for index, item in enumerate(argv, start=1):
+        if isinstance(item, str):
+            continue
+        return (
+            f"argv 第 {index} 项不是字符串（{type(item).__name__}：{item!r}）。"
+            "命令行参数必须是字符串，例如 ['--record', 'v5.joblib']；"
+            "拒绝执行，避免被 argparse 当成程序崩溃或静默忽略。"
+        )
+    return None
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """CLI 入口（T4-6.4.22：argv 可注入，便于端到端证据）。
 
@@ -467,7 +487,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "argv 必须是字符串序列（如 ['--list']），不接受裸 str"
             "（'--list' 会被按字符拆开）。"
         )
-    args = _build_parser().parse_args(None if argv is None else list(argv))
+    # T4-6.4.25：元素级也要拦。argparse 遇到非 str 元素抛的是
+    # `TypeError: 'int' object is not subscriptable`（traceback、退出码 1），
+    # 既不可读也不符合「用法错误 → 2」的约定；`None` 更糟：`--record None`
+    # 会被当成「没给参数」静默退出 0。故逐项校验后再交给 argparse。
+    # 先物化一次：`argv` 可能是生成器/迭代器，校验会把它遍历掉，
+    # 之后再 `list(argv)` 只会得到空列表（评审 M1 实测：`main(iter(["--list"]))`
+    # 会静默变成「什么都不做」）。物化后校验与解析共用同一个列表。
+    if argv is not None:
+        argv = list(argv)
+    element_problem = _argv_element_message(argv)
+    if element_problem:
+        print(element_problem, file=sys.stderr)
+        return 2
+    args = _build_parser().parse_args(argv)
     # T4-6.4.19：先判「开关键是否解析出来」，再判用法错误 —— 缺键是内部错误，
     # 不能让它落进 `_usage_conflict` 的文案里被误认成「命令行写错」。
     missing = _missing_dest_message(args)
