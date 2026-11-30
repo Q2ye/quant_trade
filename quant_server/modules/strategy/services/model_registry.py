@@ -375,11 +375,19 @@ def _read_registry(path: Path) -> Dict[str, Any]:
     「结构非法」包括字段类型脏（`history` 非 list、`approved` 非 str/None、条目非对象）：
     这类档虽能解析，但 `rollback`/`approve` 会在 `.get()`/`.append()` 上抛
     `AttributeError`/`TypeError`（T4-6.4.4 评审 S5 实测），因此同样按坏档处理。
+
+    **编码用 `utf-8-sig`**（BOM 透明，T4-6.4.8）：Windows 工具（记事本、
+    `Set-Content -Encoding utf8`）会在开头写 `EF BB BF`，正文仍是合法 JSON；
+    用 `utf-8` 读会让首个字符变成 U+FEFF 而报
+    `JSONDecodeError: Unexpected UTF-8 BOM`，把一个内容完好的档判成坏档。
+    `utf-8-sig` 只在**开头**剥 BOM，无 BOM 时与 `utf-8` 等价；非法 UTF-8 字节
+    与「BOM + 截断 JSON」仍抛 `ValueError` 子类 → 仍按坏档处理（fail-closed）。
+    写路径固定 `encoding="utf-8"`，**不写 BOM**，故 BOM 不会传播。
     """
     if not path.exists():
         return _empty()
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as exc:
         raise RegistryCorrupt(path, f"{type(exc).__name__}: {exc}") from exc
     if not isinstance(data, dict):

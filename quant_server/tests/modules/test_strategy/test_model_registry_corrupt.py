@@ -283,6 +283,157 @@ def test_quarantine_warns_when_registry_is_readable(tmp_path, caplog):
     assert any("当前可正常解析" in rec.getMessage() for rec in caplog.records)
 
 
+# ------------------------------------------- BOM 档（T4-6.4.8：BOM 透明）
+def _add_bom(path: Path) -> bytes:
+    """把现有档案改写成「BOM + 原字节」，返回写入的字节。"""
+    raw = path.read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf"), "前置条件：原档不应带 BOM"
+    payload = b"\xef\xbb\xbf" + raw
+    path.write_bytes(payload)
+    return payload
+
+
+def test_bom_prefixed_registry_loads(tmp_path):
+    """AC-1：BOM + 合法 JSON 不再是坏档——写入方能读到 2 条。
+
+    旧实现用 `encoding="utf-8"` 读，首个字符是 U+FEFF → `JSONDecodeError:
+    Unexpected UTF-8 BOM` → `RegistryCorrupt`，内容完好的档只能人工隔离。
+    """
+    _seed(tmp_path)
+    path = reg.registry_path(tmp_path)
+    _add_bom(path)
+
+    data = reg.load_for_write(base=tmp_path)
+
+    assert len(data["entries"]) == 2, "BOM 档被当成空表/坏档"
+
+
+def test_record_writes_into_bom_prefixed_registry(tmp_path):
+    """AC-2：三个写入口都经同一读入口——record 应成功且不动原有条目。"""
+    _, ids = _seed(tmp_path)
+    path = reg.registry_path(tmp_path)
+    _add_bom(path)
+    art = tmp_path / "bom-new.joblib"
+    art.write_bytes(b"artifact-bom-new")
+
+    entry = reg.record(art, {"label": "bom-new"}, base=tmp_path)
+
+    after = json.loads(path.read_text(encoding="utf-8-sig"))
+    assert set(ids) <= set(after["entries"]), "原有条目被覆盖"
+    assert len(after["entries"]) == 3
+    assert entry["id"] in after["entries"]
+
+
+def test_write_strips_bom_from_file(tmp_path):
+    """AC-3：写路径固定 `utf-8`，BOM 不传播（否则每次写都把 BOM 往后带）。"""
+    _seed(tmp_path)
+    path = reg.registry_path(tmp_path)
+    _add_bom(path)
+    art = tmp_path / "strip.joblib"
+    art.write_bytes(b"artifact-strip")
+
+    reg.record(art, {"label": "strip"}, base=tmp_path)
+
+    assert not path.read_bytes().startswith(b"\xef\xbb\xbf"), "写回仍带 BOM"
+
+
+def test_load_and_load_for_write_agree_on_bom(tmp_path):
+    """AC-4：只读方（load）与写入方（load_for_write）对同一 BOM 档给出相同结果。"""
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    _seed(plain)
+    raw = reg.registry_path(plain).read_bytes()
+
+    bom_dir = tmp_path / "bom"
+    bom_dir.mkdir()
+    reg.registry_path(bom_dir).write_bytes(b"\xef\xbb\xbf" + raw)
+
+    assert reg.load(base=bom_dir) == reg.load_for_write(base=bom_dir)
+    assert reg.load(base=bom_dir) == reg.load(base=plain)
+
+
+def test_bom_with_truncated_json_is_still_corrupt(tmp_path):
+    """AC-5：BOM 不足以让截断 JSON 变合法——仍 fail-closed、字节不变。"""
+    path = reg.registry_path(tmp_path)
+    path.write_bytes(b"\xef\xbb\xbf" + CORRUPT_TEXT.encode("utf-8"))
+    before = _read_bytes(path)
+
+    with pytest.raises(reg.RegistryCorrupt) as ei:
+        reg.load_for_write(base=tmp_path)
+
+    assert "JSONDecodeError" in ei.value.reason
+    assert _read_bytes(path) == before
+    assert not path.with_suffix(".json.tmp").exists()
+
+
+def test_bom_with_invalid_utf8_is_still_corrupt(tmp_path):
+    """AC-6：换编码不得吞掉解码错——`BOM + 0xFF` 仍是坏档。"""
+    path = reg.registry_path(tmp_path)
+    path.write_bytes(b"\xef\xbb\xbf\xff{")
+    before = _read_bytes(path)
+
+    with pytest.raises(reg.RegistryCorrupt) as ei:
+        reg.load_for_write(base=tmp_path)
+
+    assert "UnicodeDecodeError" in ei.value.reason
+    assert _read_bytes(path) == before
+    assert not path.with_suffix(".json.tmp").exists()
+
+
+def test_double_bom_is_still_corrupt(tmp_path):
+    """S9(a)：`utf-8-sig` 只剥**一个** BOM——双 BOM 的档仍非法，不得被当合法档。
+
+    这条锁的是「不许多剥」：有人在读入口写 `lstrip("\\ufeff")`（剥任意多个）时，
+    双 BOM 档会被当成合法档放过去（评审自写变异 R1 正是这样存活的）。
+    """
+    _seed(tmp_path)
+    path = reg.registry_path(tmp_path)
+    raw = path.read_bytes()
+    path.write_bytes(b"\xef\xbb\xbf\xef\xbb\xbf" + raw)
+    before = _read_bytes(path)
+
+    with pytest.raises(reg.RegistryCorrupt) as ei:
+        reg.load_for_write(base=tmp_path)
+
+    assert "JSONDecodeError" in ei.value.reason
+    assert _read_bytes(path) == before
+
+
+def test_quarantine_of_bom_file_warns_it_was_readable(tmp_path, caplog):
+    """S9(b)：BOM 档现在「可正常解析」，隔离它必须留 WARNING（与契约表一致）。
+
+    修复前 BOM 档读不出 → 隔离时**不**告警；修复后若漏掉这条，运维会以为
+    「本来就是个坏档」，看不出自己隔离了一个内容完好的档。
+    """
+    _seed(tmp_path)
+    path = reg.registry_path(tmp_path)
+    _add_bom(path)
+    before = _read_bytes(path)
+
+    with caplog.at_level(logging.WARNING, logger=reg.logger.name):
+        target = reg.quarantine(base=tmp_path)
+
+    assert _read_bytes(target) == before
+    assert any("当前可正常解析" in rec.getMessage() for rec in caplog.records)
+
+
+def test_approve_works_on_bom_prefixed_registry(tmp_path):
+    """S9(c)：三个写入口共用读入口——`approve` 在 BOM 档上同样应成功。
+
+    AC-2 只用 `record` 实证；`approve` 走的是 `load_for_write` + `save`，
+    若将来某个入口单独退回 `load()`，这里会红。
+    """
+    _, ids = _seed(tmp_path)
+    path = reg.registry_path(tmp_path)
+    _add_bom(path)
+
+    reg.approve(ids[0], base=tmp_path)
+
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    assert data["approved"] == ids[0]
+    assert not path.read_bytes().startswith(b"\xef\xbb\xbf"), "approve 写回仍带 BOM"
+
+
 # ------------------------------------------------- 训练侧的处置与顺序（AC-11）
 def _training_service_path():
     return (
