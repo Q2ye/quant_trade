@@ -805,3 +805,101 @@ def test_value_guard_tolerates_missing_key():
     """
     assert M._wait_replace_value_message(argparse.Namespace()) is None
 
+
+# ---------------------------------------------------- main(argv=...) 端到端（T4-6.4.22）
+def test_main_uses_injected_argv_and_ignores_sys_argv(monkeypatch, capsys):
+    """AC-1：注入的 argv 生效，且完全不读进程级 sys.argv。
+
+    sys.argv 被设成「缺参数」的 --record（真读它会 SystemExit 2）——能返回 0 即证明
+    argv 走到了 parse_args，本用例同时也是「测试不再依赖 monkeypatch sys.argv」的证据。
+    """
+    monkeypatch.setattr(sys, "argv", ["prog", "--record"])
+    seen: dict = {}
+
+    def _fake_command(args):
+        seen.update(vars(args))
+        return 0
+
+    monkeypatch.setattr(M, "_command", _fake_command)
+
+    assert M.main(["--list"]) == 0
+    assert seen["list"] is True
+    assert seen["record"] is None
+
+
+def test_main_rejects_bad_wait_replace_end_to_end(monkeypatch, capsys):
+    """AC-2：真实 parser → _seconds_arg → exit 2，且一行都没写出去。"""
+    calls: list = []
+
+    def _fake_record(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"id": "sha256:deadbeef", "file": "a.joblib"}
+
+    monkeypatch.setattr(M.reg, "record", _fake_record)
+    monkeypatch.setattr(M.reg, "registry_path", lambda base=None: Path("a.json"))
+
+    with pytest.raises(SystemExit) as ei:
+        M.main(["--record", "a.joblib", "--wait-replace", "abc"])
+    assert ei.value.code == 2
+    assert "不是数字（秒）" in capsys.readouterr().err
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [],
+        ["--list"],
+        ["--show"],
+        ["--record", "a.joblib"],
+        ["--record", "a.joblib", "--wait-replace", "15"],
+        ["--quarantine"],
+        ["--prune-quarantine", "--keep", "2"],
+    ],
+)
+def test_argv_matrix_never_hits_missing_key_guard(monkeypatch, capsys, argv):
+    """AC-3：真实 argv 矩阵逐条走完整入口，缺键护栏**从不**触发。
+
+    缺键只能来自源码漂移（dest= 与常量不同名），argv 永远带键；
+    这条矩阵把「护栏在真实 parser 下恒不放行」变成可执行结论（取代 T4-6.4.19 的 R4 未覆盖）。
+    """
+    monkeypatch.setattr(M, "_command", lambda args: 0)
+
+    assert M.main(argv) == 0
+    assert "内部错误：解析结果缺少" not in capsys.readouterr().err
+
+
+def test_main_none_argument_reads_sys_argv(monkeypatch, capsys):
+    """AC-4：main() 与 main(None) 等价——都走 sys.argv，解析结果逐键相同。"""
+    seen: list[dict] = []
+
+    def _fake_command(args):
+        seen.append(vars(args))
+        return 0
+
+    monkeypatch.setattr(M, "_command", _fake_command)
+    monkeypatch.setattr(sys, "argv", ["prog", "--list"])
+
+    assert M.main() == 0
+    assert M.main(None) == 0
+    assert len(seen) == 2
+    assert seen[0] == seen[1]
+    assert seen[0]["list"] is True
+
+
+def test_main_does_not_rewrite_sys_argv(monkeypatch):
+    """评审 N4：注入调用不得改写进程级 sys.argv（此前无用例锁住）。"""
+    monkeypatch.setattr(M, "_command", lambda args: 0)
+    monkeypatch.setattr(sys, "argv", ["prog", "--show"])
+
+    assert M.main(["--list"]) == 0
+    assert sys.argv == ["prog", "--show"]
+
+
+def test_bare_str_argv_is_rejected(monkeypatch):
+    """评审 N5 / S4：裸 str 会被按字符拆开，显式拒绝而不是静默 exit 2。"""
+    monkeypatch.setattr(M, "_command", lambda args: 0)
+
+    with pytest.raises(TypeError) as ei:
+        M.main("--list")
+    assert "不接受裸 str" in str(ei.value)

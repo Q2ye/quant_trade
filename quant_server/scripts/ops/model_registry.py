@@ -17,6 +17,7 @@ import argparse
 import math
 import sys
 from pathlib import Path
+from typing import Optional, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -395,8 +396,24 @@ def _wait_replace_value_message(args: argparse.Namespace) -> str | None:
     )
 
 
-def main() -> int:
-    args = _build_parser().parse_args()
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """CLI 入口（T4-6.4.22：argv 可注入，便于端到端证据）。
+
+    argv=None（默认）= 沿用 sys.argv[1:]（parse_args(None) 的标准库语义），
+    脚本入口 raise SystemExit(main()) 因此零改动；传序列则**完全不读** sys.argv，
+    让「真实 parser → 真实护栏 → 真实退出码」这条链可以被一条测试驱动，
+    而不必再 monkeypatch _build_parser 或进程级 sys.argv。
+
+    注意：本参数只用于注入命令行**字符串**，不注入解析结果 —— 残缺 Namespace
+    仍不可构造（那正是 T4-6.4.19 要防的误用）。裸 str（如 "--list"）会被按字符
+    拆开，故显式拒绝，要求传 ["--list"] 这样的序列。
+    """
+    if isinstance(argv, str):
+        raise TypeError(
+            "argv 必须是字符串序列（如 ['--list']），不接受裸 str"
+            "（'--list' 会被按字符拆开）。"
+        )
+    args = _build_parser().parse_args(None if argv is None else list(argv))
     # T4-6.4.19：先判「开关键是否解析出来」，再判用法错误 —— 缺键是内部错误，
     # 不能让它落进 `_usage_conflict` 的文案里被误认成「命令行写错」。
     missing = _missing_dest_message(args)
