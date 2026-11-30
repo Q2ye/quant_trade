@@ -181,3 +181,109 @@ def test_library_missing_file_without_record_still_raises(monkeypatch):
         reg.main(["--list"])
 
     assert excinfo.value is sentinel
+
+
+# ---------------------------------------------------------------- FILE_PATH_DESTS（T4-6.4.42）
+
+
+def test_file_path_dests_match_real_parser():
+    """AC-2：表里的每个 dest 都必须是 parser 真实存在的 dest（不是笔误）。"""
+    dests = set(vars(reg._build_parser().parse_args([])))
+    table = reg.FILE_PATH_DESTS
+
+    assert isinstance(table, tuple)
+    assert table, "FILE_PATH_DESTS 不得为空：读工件文件的子命令至少有一个"
+    missing = [dest for dest in table if dest not in dests]
+    assert missing == [], f"FILE_PATH_DESTS 里登记了 parser 不存在的 dest：{missing}"
+
+
+def test_guard_follows_the_table(tmp_path, monkeypatch):
+    """AC-3：把 `approve` 临时加进表（模拟未来 `--approve <path>`），守卫立刻为它生效。"""
+    monkeypatch.setattr(reg, "FILE_PATH_DESTS", ("record", "approve"))
+    missing = tmp_path / "gone.joblib"
+
+    message = reg._record_target_message(_ns(approve=str(missing)))
+
+    assert message is not None
+    assert "--approve 指向的工件不存在" in message
+    assert str(missing) in message
+
+
+def test_fallback_follows_the_table(tmp_path, monkeypatch, capsys):
+    """AC-4：兜底分支同样按表判定——`approve` 缺文件 → rc=2 + 一行提示，且说对 dest 名。"""
+    monkeypatch.setattr(reg, "FILE_PATH_DESTS", ("record", "approve"))
+    sentinel = FileNotFoundError(2, "No such file or directory", str(tmp_path / "gone.joblib"))
+
+    def boom(*args, **kwargs):
+        raise sentinel
+
+    monkeypatch.setattr(reg.reg, "approve", boom)
+    monkeypatch.setattr(reg, "_record_target_message", lambda args: None)  # 只验兜底，不验预检
+
+    rc = reg.main(["--approve", "sha256:deadbeef"])
+
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "--approve 指向的工件不存在" in err
+    assert "--record" not in err
+    assert "Traceback" not in err
+
+
+def test_table_entries_are_path_typed():
+    """AC-2（评审 M12）：表里只能登记 `metavar="PATH"` 的参数。
+
+    `--approve` / `--target` 收的是 id 而不是路径：把它们写进表里，`--approve sha256:xxx`
+    会被当成「文件不存在」误拦成 rc=2。语义断言比「dest 存在」更能拦住这类改法。
+    """
+    actions = {action.dest: action for action in reg._build_parser()._actions}
+
+    wrong = [
+        (dest, actions[dest].metavar if dest in actions else "（parser 里没有这个 dest）")
+        for dest in reg.FILE_PATH_DESTS
+        if dest not in actions or actions[dest].metavar != "PATH"
+    ]
+    assert wrong == [], f"FILE_PATH_DESTS 里只能有 metavar=PATH 的参数，收到：{wrong}"
+
+
+def test_every_path_typed_argument_is_declared():
+    """AC-2（评审 M12 反向）：parser 里所有 `metavar="PATH"` 的参数都必须在表里。"""
+    declared = {
+        action.dest
+        for action in reg._build_parser()._actions
+        if action.metavar == "PATH"
+    }
+
+    assert declared == set(reg.FILE_PATH_DESTS)
+
+
+def test_guard_scans_every_entry(tmp_path, monkeypatch):
+    """AC-3（评审 M11）：靠前的 dest 是合法文件时也要继续扫，不能提前 return None。"""
+    legit = tmp_path / "ok.joblib"
+    legit.write_bytes(b"payload")
+    missing = tmp_path / "gone.joblib"
+    monkeypatch.setattr(reg, "FILE_PATH_DESTS", ("record", "approve"))
+
+    message = reg._record_target_message(_ns(record=str(legit), approve=str(missing)))
+
+    assert message is not None
+    assert "--approve 指向的工件不存在" in message
+
+
+def test_fallback_prefers_first_declared_dest(tmp_path, monkeypatch):
+    """AC-4（评审 M8）：多个 dest 同时有值时按表声明顺序取第一个，不是取最后一个。"""
+    monkeypatch.setattr(reg, "FILE_PATH_DESTS", ("record", "approve"))
+
+    hit = reg._pending_file_path_dest(
+        _ns(record=str(tmp_path / "a.joblib"), approve=str(tmp_path / "b.joblib"))
+    )
+
+    assert hit == "record"
+
+
+def test_approve_unknown_id_is_not_swallowed(capsys):
+    """AC-5（评审 S1）：`--approve <未知 id>` 仍走库层 KeyError，不被路径守卫误拦成 rc=2。"""
+    with pytest.raises(KeyError):
+        reg.main(["--approve", "sha256:deadbeef"])
+
+    err = capsys.readouterr().err
+    assert "指向的工件不存在" not in err

@@ -356,36 +356,70 @@ def _command(args: argparse.Namespace) -> int:
     return 0
 
 
+FILE_PATH_DESTS: Tuple[str, ...] = ("record",)
+"""读工件文件的子命令 dest 列表（T4-6.4.42）。
+
+新增一个「读工件文件」的子命令时**只改这里**：
+① `_record_target_message()` 会为它做「文件不存在 / 不是文件」的预检；
+② `main()` 的 `except FileNotFoundError` 会把它转成 rc=2 的一行提示。
+
+两处都只读这张表，不得再出现 dest 名字面量。用例守的是两件事：
+① 表里每一项都是 parser 真实存在、且 `metavar="PATH"` 的参数（把收 id 的 dest 写进来会误拦）；
+② 反过来，parser 里所有 `metavar="PATH"` 的参数都必须在表里（新增读文件参数忘了登记会红）。
+"""
+
+
 def _record_target_message(args: argparse.Namespace) -> Optional[str]:
-    """`--record` 的路径守卫（T4-6.4.39）。
+    """工件文件路径守卫（T4-6.4.39 起，T4-6.4.42 起按 `FILE_PATH_DESTS` 表生效）。
+
+    函数名沿用 `_record_target_message`：T4-6.4.39 的 `fake_record_path` marker fixture
+    与既有用例按这个名字打桩，改名会让它们一起失效（属另一层重构）。
 
     为什么在 CLI 层拦：库层 `artifact_id()` 对不存在的路径抛 `FileNotFoundError`
     （traceback + 退出码 1），对目录在 Windows 上抛 `PermissionError`（会被
     `_replace_hint` 误指成「替换预算不足」，指引方向全错）。两者都是用法错误
     （路径打错 / 还没训练完），应给一行下一步 + 退出码 2。
     """
-    raw = getattr(args, "record", None)
-    if not raw:
-        return None
-    path = Path(raw)
-    if path.is_file():
-        return None
-    if path.exists():
+    for dest in FILE_PATH_DESTS:
+        raw = getattr(args, dest, None)
+        if not raw:
+            continue
+        path = Path(raw)
+        if path.is_file():
+            continue
+        if path.exists():
+            return (
+                f"--{dest} 指向的不是文件：{raw}"
+                "（目录不能当工件登记）。下一步：给出 .joblib 文件本身的完整路径。"
+            )
         return (
-            f"--record 指向的不是文件：{raw}"
-            "（目录不能当工件登记）。下一步：给出 .joblib 文件本身的完整路径。"
+            f"--{dest} 指向的工件不存在：{raw}"
+            "。下一步：确认路径拼写，或先跑训练让工件落到 storage/models/ 下。"
         )
-    return (
-        f"--record 指向的工件不存在：{raw}"
-        "。下一步：确认路径拼写，或先跑训练让工件落到 storage/models/ 下。"
-    )
+    return None
 
 
-def _missing_record_hint(exc: OSError) -> str:
-    """`--record` 找不到文件时的兜底提示（T4-6.4.39，竞态窗口用）。"""
+def _pending_file_path_dest(args: argparse.Namespace) -> Optional[str]:
+    """兜底分支要提示的那个 dest：按 `FILE_PATH_DESTS` 的声明顺序取第一个非空值。
+
+    抽成函数是为了让「多个 dest 同时给值时取哪一个」可被测——顺序本身是契约
+    （表里靠前的 dest 先声明、先提示），写成内联 `next(...)` 时无法用用例钉住。
+    """
+    for dest in FILE_PATH_DESTS:
+        if getattr(args, dest, None):
+            return dest
+    return None
+
+
+def _missing_record_hint(exc: OSError, dest: str = "record") -> str:
+    """读工件文件时找不到文件的兜底提示（T4-6.4.39 起，T4-6.4.42 起带 dest）。
+
+    `dest` 默认 `"record"`：既有调用方与用例按单参调用，行为逐字不变；
+    兜底分支会传命中的那个 dest，避免「--approve 缺文件却提示 --record」的误导。
+    """
     name = getattr(exc, "filename", None) or "（路径未知）"
     return (
-        f"--record 指向的工件不存在：{name}"
+        f"--{dest} 指向的工件不存在：{name}"
         "。下一步：确认路径拼写，或先跑训练让工件落到 storage/models/ 下。"
     )
 
@@ -614,8 +648,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except FileNotFoundError as exc:
         # T4-6.4.39：守卫与登记之间有时间窗（工件被清理/重写），竞态下也要给
         # 一行提示而不是 traceback；其它动作的 FileNotFoundError 继续原样抛。
-        if getattr(args, "record", None):
-            print(_missing_record_hint(exc), file=sys.stderr)
+        # T4-6.4.42：判定改为按 FILE_PATH_DESTS 表派生，新增读工件文件的子命令只改那张表。
+        hit = _pending_file_path_dest(args)
+        if hit:
+            print(_missing_record_hint(exc, hit), file=sys.stderr)
             return 2
         raise
     except PermissionError as exc:
