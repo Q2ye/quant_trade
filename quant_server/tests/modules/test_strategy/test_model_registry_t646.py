@@ -86,7 +86,7 @@ def test_invalid_budget_fails_before_taking_lock(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         reg.record(_artifact(tmp_path), base=tmp_path, retry_seconds=-1)
     assert not reg.registry_path(tmp_path).exists()
-    assert not reg.registry_path(tmp_path).with_suffix(".json.tmp").exists()
+    assert reg.tmp_files(reg.registry_path(tmp_path)) == []
 
 
 def test_invalid_budget_rejected_before_lock_with_explicit_timeout(tmp_path, monkeypatch):

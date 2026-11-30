@@ -59,7 +59,7 @@ def test_record_refuses_corrupt_registry_and_leaves_file_untouched(tmp_path):
     assert ei.value.path == path
     assert str(path) in str(ei.value)
     assert _read_bytes(path) == before, "坏档被覆盖了 —— 这正是本 REQ 要禁止的数据丢失"
-    assert not path.with_suffix(".json.tmp").exists(), "失败路径不应留下临时文件"
+    assert reg.tmp_files(path) == [], "失败路径不应留下临时文件"
 
 
 def test_approve_refuses_corrupt_registry(tmp_path):
@@ -150,7 +150,7 @@ def test_read_failure_is_corrupt_not_empty(tmp_path):
     art.write_bytes(b"artifact")
     with pytest.raises(reg.RegistryCorrupt):
         reg.record(art, base=tmp_path)
-    assert path.is_dir() and not path.with_suffix(".json.tmp").exists()
+    assert path.is_dir() and reg.tmp_files(path) == []
 
 
 @pytest.mark.parametrize(
@@ -363,7 +363,7 @@ def test_bom_with_truncated_json_is_still_corrupt(tmp_path):
 
     assert "JSONDecodeError" in ei.value.reason
     assert _read_bytes(path) == before
-    assert not path.with_suffix(".json.tmp").exists()
+    assert reg.tmp_files(path) == []
 
 
 def test_bom_with_invalid_utf8_is_still_corrupt(tmp_path):
@@ -377,7 +377,7 @@ def test_bom_with_invalid_utf8_is_still_corrupt(tmp_path):
 
     assert "UnicodeDecodeError" in ei.value.reason
     assert _read_bytes(path) == before
-    assert not path.with_suffix(".json.tmp").exists()
+    assert reg.tmp_files(path) == []
 
 
 def test_double_bom_is_still_corrupt(tmp_path):

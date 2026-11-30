@@ -29,6 +29,7 @@ import math
 import os
 import re
 import time
+import uuid
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -62,6 +63,20 @@ MAX_QUARANTINE_SEQUENCE = 99
 QUARANTINE_WARN_COUNT = 5
 # `prune_quarantine` 的默认保留份数（显式命令才删，库层绝不隐式清理）。
 QUARANTINE_KEEP_DEFAULT = 10
+# T4-6.4.9：临时文件名带 `pid` + 随机串（`model_registry.json.<pid>-<8hex>.tmp`）。
+# 固定名 `model_registry.json.tmp` 的问题是：替换预算耗尽后 tmp 被保留，但只要再来一次
+# 写入就会用同名 tmp 覆盖它 —— 人工来不及改名就永久失去那份可恢复载荷。
+TMP_TOKEN_HEX = 8
+# 陈旧临时文件的清理阈值（秒）：`save()` 开头顺手清掉「本注册表 + mtime 超过 7 天」的 tmp。
+# 只按 mtime（文件系统墙钟语义），与替换预算的 `time.monotonic()` 不混用。
+TMP_STALE_SECONDS = 7 * 24 * 3600
+# 只认本模块自己造的临时文件名：`<注册表名>.<pid>-<8hex>.tmp`。历史固定名
+# `model_registry.json.tmp` 刻意**不**匹配（保守忽略，避免误删别人手工留下的证据）。
+# 令牌宽度由 `TMP_TOKEN_HEX` 拼进来：改常量时正则自动跟随，不会出现「生成 16 位、
+# 只认 8 位」的静默失效（诊断与清理都会因此变哑）。
+_TMP_NAME_RE = re.compile(
+    rf"^(?P<stem>.+)\.(?P<pid>\d+)-(?P<token>[0-9a-f]{{{TMP_TOKEN_HEX}}})\.tmp$"
+)
 
 
 class RegistryLockTimeout(RuntimeError):
@@ -667,6 +682,73 @@ def _lock_wait_limit(
     return DEFAULT_LOCK_TIMEOUT + budget
 
 
+def new_tmp_path(path: Path) -> Path:
+    """本次写入专用的临时文件路径（与目标同目录、同卷，名字唯一）。
+
+    为什么不用固定名 `model_registry.json.tmp`（T4-6.4.9）：替换失败后 tmp 被保留，
+    但下一次任何写入都会用同名 tmp 覆盖它 —— 探针实测第二次失败后第一次的载荷已
+    不可恢复。名字里带 pid 与随机串后，每次写入各占一个名字，失败留下的那份不会被
+    后来者踩掉。令牌用 `uuid4().hex[:8]`（32 位随机）而非时间戳：同一毫秒内两次
+    写入也不会撞名，且名字长度固定。
+    """
+    return path.with_name(f"{path.name}.{os.getpid()}-{uuid.uuid4().hex[:TMP_TOKEN_HEX]}.tmp")
+
+
+def tmp_files(path: Path) -> List[Path]:
+    """本注册表的临时文件（诊断 / 清理共用），按名字序返回。
+
+    只认 `<注册表名>.<pid>-<8hex>.tmp`：同目录其它 `.tmp`（含历史固定名
+    `model_registry.json.tmp`）一律不返回 —— 清理动作宁可保守，也不替别人删文件。
+    """
+    stem = path.name
+    found: List[Path] = []
+    for item in path.parent.glob(f"{stem}.*.tmp"):
+        matched = _TMP_NAME_RE.match(item.name)
+        if matched is None or matched.group("stem") != stem:
+            continue
+        found.append(item)
+    return sorted(found)
+
+
+def _prune_stale_tmps(path: Path, *, now: Optional[float] = None) -> List[Path]:
+    """删掉本注册表「超过 `TMP_STALE_SECONDS` 未改动」的临时文件（best-effort）。
+
+    只在 `save()` 开头调用，作用是给失败留下的载荷一个自动过期的出口：否则 tmp 会
+    无限累积（本 REQ 不做队列，失败载荷靠 ERROR 文案里的人工恢复动作处理）。
+    任何单文件失败（stat 失败 / 删不掉）都只 WARNING 跳过，绝不让清理妨碍本次写入。
+    """
+    current = time.time() if now is None else now
+    removed: List[Path] = []
+    try:
+        candidates = tmp_files(path)
+    except OSError as exc:
+        # 目录不可读（极端 ACL / 网络盘）时连列表都拿不到：清理必须让路给本次写入。
+        logger.warning("注册表临时文件列不出来，跳过清理：%s（%s）", path.parent, exc)
+        return removed
+    for item in candidates:
+        try:
+            modified = item.stat().st_mtime
+        except OSError as exc:
+            logger.warning("注册表临时文件读不到状态，跳过清理：%s（%s）", item, exc)
+            continue
+        if current - modified <= TMP_STALE_SECONDS:
+            continue
+        try:
+            item.unlink()
+        except OSError as exc:
+            logger.warning("注册表临时文件删不掉，跳过：%s（%s）", item, exc)
+            continue
+        removed.append(item)
+    if removed:
+        logger.warning(
+            "已清理 %d 个陈旧注册表临时文件（超过 %.1f 天未改动）：%s",
+            len(removed),
+            TMP_STALE_SECONDS / 86400.0,
+            ", ".join(item.name for item in removed),
+        )
+    return removed
+
+
 def _replace_with_retry(
     tmp: Path, path: Path, *, retry_seconds: Optional[float] = None
 ) -> None:
@@ -711,7 +793,7 @@ def _replace_with_retry(
                 abs_tmp = tmp.resolve()
                 abs_path = path.resolve()
                 if tmp.exists():
-                    where = f"临时文件保留在 {abs_tmp}"
+                    where = f"临时文件保留在 {abs_tmp}（文件名唯一，后续写入不会覆盖它）"
                 else:
                     where = f"临时文件已不在盘上（{abs_tmp}），只能重跑本次写入命令"
                 logger.error(
@@ -741,20 +823,25 @@ def save(
 
     失败契约（调用方据此判断盘面状态，不必读实现）：
 
-    - **成功**：目标注册表被整体替换为新内容（先写 `.json.tmp` 再 `os.replace`，读者
+    - **成功**：目标注册表被整体替换为新内容（先写临时文件再 `os.replace`，读者
       要么看到旧版、要么看到新版，不会看到半截）。
     - **替换失败**（读者持句柄超预算）：目标文件**保持原样**（一个字节都不改）；临时文件
-      保留在原位（`_replace_with_retry` 打一条 ERROR 并给出它的绝对路径与恢复动作）；
+      保留在原位且**名字唯一**（`<注册表名>.<pid>-<8hex>.tmp`，后续写入不会覆盖它；
+      `_replace_with_retry` 打一条 ERROR 并给出它的绝对路径与恢复动作）；
       抛出的是最后一次 `os.replace` 的**原始 `PermissionError` 对象**，不是包装异常。
     - **非法 `retry_seconds`**（负数 / `nan` / `inf` / 非数值）：在**写盘前**抛 `ValueError`，
-      目标与临时文件都不变——盘面不会留下一个没人认领的 `.json.tmp`。
+      目标与临时文件都不变——盘面不会留下一个没人认领的临时文件。
     - **其它 `OSError`**（临时文件写不进去 / 目录建不出来）：原样抛给调用方，目标不变。
+
+    T4-6.4.9：写盘前会清掉本注册表「mtime 超过 `TMP_STALE_SECONDS`（7 天）」的临时文件
+    （只 WARNING 不抛错），给失败留下的载荷一个自动过期的出口。
     """
     # 先校验再落盘：非法预算必须在写 tmp 之前失败，否则盘面会多出一个没人认领的 .json.tmp
     budget = None if retry_seconds is None else _checked_retry_seconds(retry_seconds)
     path = registry_path(base)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
+    _prune_stale_tmps(path)
+    tmp = new_tmp_path(path)
     tmp.write_text(
         json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",

@@ -383,14 +383,15 @@ def test_persistent_replace_permission_error_raises_original(reg_dir, monkeypatc
     """
     reg.save(reg._empty())
     path = reg.registry_path()
-    tmp = path.with_suffix(".json.tmp")
     before = path.read_text(encoding="utf-8")
     calls = {"n": 0}
+    seen = {"src": None}
     sentinel = PermissionError(13, "拒绝访问。", str(path))
 
     def always_locked(src, dst):
         calls["n"] += 1
-        assert Path(src) == tmp and Path(dst) == path  # 只拦注册表替换，别拦到别处
+        seen["src"] = Path(src)
+        assert Path(dst) == path  # 只拦注册表替换，别拦到别处
         raise sentinel
 
     monkeypatch.setattr(reg.os, "replace", always_locked)
@@ -410,6 +411,8 @@ def test_persistent_replace_permission_error_raises_original(reg_dir, monkeypatc
     assert calls["n"] > 1
     assert 0.15 <= elapsed < 1.0  # 预算 0.2s；若把常量写死成 1.0 会拖到 1s 以上
     assert path.read_text(encoding="utf-8") == before  # 旧内容完好
+    tmp = reg.tmp_files(path)[0]  # T4-6.4.9：临时文件名唯一，只能从入口取
+    assert seen["src"] == tmp, "被替换的源必须是本次的临时文件"
     assert tmp.exists()  # M2：临时文件保留，可手工改名恢复
     assert json.loads(tmp.read_text(encoding="utf-8"))["approved"] == "sha256:newpayload"
     errors = [r for r in caplog.records if r.levelno == logging.ERROR]
@@ -420,6 +423,7 @@ def test_persistent_replace_permission_error_raises_original(reg_dir, monkeypatc
     message = errors[0].getMessage()
     for piece in ("重试", "耗时", "预算", str(tmp), str(path), "--wait-replace"):
         assert piece in message, f"恢复文案缺「{piece}」：{message}"
+    assert "不会覆盖" in message  # T4-6.4.9：文件名唯一，后续写入不覆盖
     assert not [
         r for r in caplog.records
         if r.levelno == logging.WARNING and "注册表替换被占用" in r.getMessage()
@@ -629,6 +633,7 @@ def test_failure_message_paths_are_absolute(tmp_path, monkeypatch, caplog):
     assert len(errors) == 1
     message = errors[0].getMessage()
     expected_path = (rel / reg.REGISTRY_NAME).resolve()
-    expected_tmp = expected_path.with_suffix(".json.tmp")
+    leftover = reg.tmp_files(expected_path)
+    assert len(leftover) == 1, "失败后应恰好留下一个临时文件"
     assert str(expected_path) in message
-    assert str(expected_tmp) in message
+    assert str(leftover[0].resolve()) in message
