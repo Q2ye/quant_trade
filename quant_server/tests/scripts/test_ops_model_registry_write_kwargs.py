@@ -44,7 +44,11 @@ def test_valid_values_keep_formula(value, expected_retry):
 
 
 def test_text_value_raises_value_error_with_cli_wording():
-    """AC-4：`"abc"` 从「未捕获 TypeError」变成可读 `ValueError`，文案与 CLI 护栏同一句。"""
+    """AC-4：`"abc"` 从「未捕获 TypeError」变成可读 `ValueError`，文案含 CLI 护栏同一句。
+
+    T4-6.4.41 起消息前面多一层「内部契约违例」名牌（`reg.WRITE_KWARGS_CONTRACT_PREFIX`），
+    护栏整句仍是 `_wait_replace_value_message` 的返回值 —— 判定与措辞仍单源。
+    """
     args = _ns(**{reg.WAIT_REPLACE_DEST: "abc"})
     expected = reg._wait_replace_value_message(args)
     assert expected is not None  # 前提：同一参数下护栏确实认为非法
@@ -52,8 +56,33 @@ def test_text_value_raises_value_error_with_cli_wording():
     with pytest.raises(ValueError) as ei:
         reg._write_kwargs(args)
 
-    assert str(ei.value) == expected
+    message = str(ei.value)
+    assert message == reg.WRITE_KWARGS_CONTRACT_PREFIX + expected
+    assert message.startswith("内部契约违例")
+    assert expected in message
     assert not isinstance(ei.value, TypeError)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["abc", -1, 61, 10**309],
+)
+def test_error_is_marked_as_contract_violation(value):
+    """AC-2/AC-3（T4-6.4.41）：四类非法取值都带「内部契约违例」名牌，且护栏整句逐字在内。
+
+    断言口径：消息 = 常量 + `_wait_replace_value_message` 的返回值（逐字拼接），
+    因此前缀不含开关名、整句只出现一次；不复制任何判定条件。
+    """
+    args = _ns(**{reg.WAIT_REPLACE_DEST: value})
+    expected = reg._wait_replace_value_message(args)
+    assert expected is not None
+
+    with pytest.raises(ValueError) as ei:
+        reg._write_kwargs(args)
+
+    message = str(ei.value)
+    assert message == reg.WRITE_KWARGS_CONTRACT_PREFIX + expected
+    assert message.count("--wait-replace") == expected.count("--wait-replace")
 
 
 @pytest.mark.parametrize(
@@ -129,8 +158,54 @@ def test_source_reuses_the_single_wording_function():
     exc = raises[0].exc
     assert isinstance(exc, ast.Call), "raise 的不是一个调用"
     assert isinstance(exc.func, ast.Name) and exc.func.id == "ValueError"
-    assert len(exc.args) == 1 and isinstance(exc.args[0], ast.Name)
-    assert exc.args[0].id in assigned, "ValueError 的实参不是护栏函数的返回值"
+    assert len(exc.args) == 1
+    # T4-6.4.41 起实参形态是 `WRITE_KWARGS_CONTRACT_PREFIX + problem`：
+    # 左侧必须引用护栏函数的返回值，右侧必须是那个名牌常量（不允许手抄任何文案）。
+    arg = exc.args[0]
+    assert isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Add), (
+        "ValueError 的实参不是「契约前缀 + 护栏整句」的拼接"
+    )
+    assert isinstance(arg.left, ast.Name) and isinstance(arg.right, ast.Name), (
+        "拼接的两侧都必须是对名字的引用（不允许内联字面量）"
+    )
+    operands = (arg.left.id, arg.right.id)
+    assert "WRITE_KWARGS_CONTRACT_PREFIX" in operands, (
+        "拼接里没有出现 WRITE_KWARGS_CONTRACT_PREFIX 常量"
+    )
+    assert any(name in assigned for name in operands), (
+        "拼接里没有护栏函数 (_wait_replace_value_message) 的返回值"
+    )
+
+    prefix = reg.WRITE_KWARGS_CONTRACT_PREFIX
+    assert prefix.startswith("内部契约违例")
+    # 前缀的「实质内容」也要锁：删掉「（…未过 main() 护栏）」这段上下文即红。
+    # 不硬编码函数名 `_write_kwargs`（避免 R4 的改名脆性），只要求点出 main() 这道护栏。
+    assert "main()" in prefix, (
+        f"契约前缀丢了「未过 main() 护栏」这一上下文，等于只剩一个不解释的名牌：{prefix!r}"
+    )
+    assert len(prefix) >= 30, f"契约前缀被截短：{prefix!r}"
+    for banned in ("不是数字", "取值区间", "--wait-replace"):
+        assert banned not in prefix, (
+            f"契约前缀里出现了护栏措辞 {banned!r}，会让「单源」失效：{prefix!r}"
+        )
+
+    # 判定不得复制：函数体里只允许 `is None` / `is not None` 这两种比较，
+    # 且不得出现 isinstance / isnan / isfinite / float / int 这类「再判定一遍」的调用。
+    compare_ops = {
+        type(node.ops[0]) for node in ast.walk(func) if isinstance(node, ast.Compare)
+    }
+    assert compare_ops <= {ast.Is, ast.IsNot}, (
+        f"函数体里出现了数值/区间比较，说明判定被复制了第二份：{compare_ops}"
+    )
+    called = {
+        node.func.id
+        for node in ast.walk(func)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    banned_calls = called & {"isinstance", "isnan", "isfinite", "float", "int", "abs"}
+    assert banned_calls == set(), (
+        f"函数体里出现了「再判定一遍」的调用 {sorted(banned_calls)}，判定应只有 _seconds_problem 一处"
+    )
 
     docstring = _docstring_of(func) or ""
     inline = [

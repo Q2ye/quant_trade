@@ -241,6 +241,13 @@ def _corrupt_hint(exc: Exception) -> str:
     )
 
 
+# T4-6.4.41：内部调用方看到的异常要能区分「用户敲错」与「调用路径漏了护栏」。
+# 判定与护栏措辞仍只有一处（`_wait_replace_value_message`），这里只加名牌。
+WRITE_KWARGS_CONTRACT_PREFIX = (
+    "内部契约违例（_write_kwargs 收到的取值未过 main() 护栏）："
+)
+
+
 def _write_kwargs(args: argparse.Namespace) -> dict:
     """写操作的额外关键字参数（T4-6.4.5）。
 
@@ -254,13 +261,18 @@ def _write_kwargs(args: argparse.Namespace) -> dict:
     但它是唯一把取值带进 `retry + 1.0` 的入口——直接构造 `Namespace` 调用时，非法值过去会
     traceback（`"abc"`）或静默算出错预算（`-1`/`61`/`nan`/`inf`/`True`）。故这里再校验一次，
     复用 `_wait_replace_value_message` 保证与 CLI 用户看到的是同一句话。
+
+    异常契约（T4-6.4.41）：非法取值抛 `ValueError`，消息是
+    `WRITE_KWARGS_CONTRACT_PREFIX` + 护栏整句 —— 前缀说明「这是**内部契约违例**（调用方本该
+    先过 `main()` 的护栏）」，整句保证判定与措辞仍单源。CLI 用户在 `main()` 就拿到 `rc=2`，
+    永远看不到这条异常，故用户可见文案零变化。
     """
     retry = getattr(args, WAIT_REPLACE_DEST, None)
     if retry is None:
         return {}
     problem = _wait_replace_value_message(args)
     if problem is not None:
-        raise ValueError(problem)
+        raise ValueError(WRITE_KWARGS_CONTRACT_PREFIX + problem)
     return {
         "timeout": max(reg.DEFAULT_LOCK_TIMEOUT, retry + 1.0),
         "retry_seconds": retry,
