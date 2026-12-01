@@ -5,8 +5,17 @@
   "status": "DONE",
   "created": "2026-12-01",
   "updated": "2026-12-01",
-  "commits": [],
-  "scope": [],
+  "commits": [
+    "c020e1b"
+  ],
+  "scope": [
+    "quant_server/scripts/ops/model_registry.py",
+    "quant_server/tests/scripts/test_ops_model_registry_seconds_msgs.py",
+    "docs/review/18-二期可执行任务清单-2026-11.md",
+    "docs/09-交付记录/INDEX.md",
+    "docs/09-交付记录/REQ-20261201-t6444-seconds-range-single-source",
+    "docs/09-交付记录/.active"
+  ],
   "approvals": {
     "S1": {
       "at": "2026-12-01 00:40",
