@@ -111,7 +111,7 @@ def _build_parser() -> argparse.ArgumentParser:
         type=_seconds_arg,
         default=None,
         help=(
-            "放宽「替换注册表」的重试预算（秒，0~60；默认用库内 1s）。"
+            f"放宽「替换注册表」的重试预算（秒，{seconds_range_span()}；默认用库内 1s）。"
             "对 --record/--approve/--rollback 生效（等锁上限同步放宽），"
             "也作用于 --quarantine 的改名重试。只读动作（--list/--show）不接受该开关。"
             "长预算会按住写锁同样久：服务端正在写时不要用。"
@@ -150,10 +150,41 @@ def _lock_timeout_hint(exc: Exception) -> str:
 #   CLI：argparse 自动前缀 `argument --wait-replace:`；
 #   运行期：`_wait_replace_value_message` 的包装句 `--wait-replace 取值非法（…）`。
 # 常量自己再带一份前缀，运行期就会出现 `--wait-replace 取值非法（--wait-replace …）`。
+#
+# 区间也单源（T4-6.4.44）：上下限只在 `SECONDS_MIN` / `SECONDS_MAX` 写一次，
+# 区间文字分两种形态，各有唯一产出者：
+#   - `seconds_range_span()` → `0~60`（不带单位，用于「（秒，0~60；…）」这类自带单位的句子）；
+#   - `seconds_range_text()` → `0~60 秒`（带单位，用于越界句、溢出句、包装句）。
+# 三个句子使用者都调 `seconds_range_text()`，改上限只需改 `SECONDS_MAX`——句子与判定同时变。
+SECONDS_MIN = 0.0
+SECONDS_MAX = 60.0
+
+
+def seconds_range_span() -> str:
+    """`--wait-replace` 区间的纯数字形式（`0~60`，不含单位）。
+
+    单独抽出来是因为 `--help` 的原句已经是「（秒，0~60；…）」，单位在外面——
+    直接把带单位的 `seconds_range_text()` 塞进去会渲染成「（秒，0~60 秒；…）」，
+    多出一个「秒」（评审 M1 发现，T4-6.4.44）。
+    """
+    return f"{SECONDS_MIN:g}~{SECONDS_MAX:g}"
+
+
+def seconds_range_text() -> str:
+    """`--wait-replace` 取值区间的人读形式（由 `SECONDS_MIN`/`SECONDS_MAX` 派生）。
+
+    唯一产出「0~60 秒」这段文字的地方：以前 `SECONDS_OUT_OF_RANGE` 与包装句各写一份，
+    改上限要同时改两处，漏一处就出现「拒绝 61 却说按 0~60 给」的自相矛盾（T4-6.4.44）。
+    """
+    return f"{seconds_range_span()} 秒"
+
+
+# 导入时快照：仅供文档/展示与「默认值」断言；**行为路径一律调 `seconds_range_text()`**
+# （快照不跟随 `SECONDS_MAX` 的变更，联动用例须直接调函数）。
+SECONDS_RANGE_TEXT = seconds_range_text()
+
 SECONDS_NOT_NUMBER = "不是数字（秒）"
 SECONDS_NOT_FINITE = "必须是有限数字（秒）"
-SECONDS_OUT_OF_RANGE = "取值区间 0~60 秒"
-SECONDS_OVERFLOW = "取值区间 0~60 秒，收到超出浮点范围的整数"
 
 
 def _seconds_problem(value: object) -> str | None:
@@ -172,18 +203,19 @@ def _seconds_problem(value: object) -> str | None:
         # 超大 int（10**309 起）转 float 会抛 OverflowError：不在这里拦，异常会冒到
         # main() 之外变成 traceback（T4-6.4.21 评审 M1）。文案刻意不插值 value!r ——
         # 10**5000 的十进制表示超过 Python 3.11 的 4300 位上限，插值本身会抛 ValueError。
-        return SECONDS_OVERFLOW
+        return f"取值区间 {seconds_range_text()}，收到超出浮点范围的整数"
     if not math.isfinite(number):
         return f"{SECONDS_NOT_FINITE}：{value!r}"
-    if not 0.0 <= number <= 60.0:
-        return f"{SECONDS_OUT_OF_RANGE}，收到 {value!r}"
+    if not SECONDS_MIN <= number <= SECONDS_MAX:
+        return f"取值区间 {seconds_range_text()}，收到 {value!r}"
     return None
 
 
 def _seconds_arg(text: str) -> float:
     """`--wait-replace` 的入参校验（CLI 是唯一允许放宽预算的入口，必须显式给对）。
 
-    区间上限 60s：再长就等于「让写者按住锁一分钟」，与它想解决的「读者长驻」不成比例
+    区间上限见 `SECONDS_MAX`（默认 60s）：再长就等于「让写者按住锁一分钟」，与它想解决的
+    「读者长驻」不成比例
     （真实场景是杀软/备份的秒级扫描）。`nan`/`inf` 会被 `math.isfinite` 拦下——
     `inf` 会让重试预算无穷（`_checked_retry_seconds` 也会拒，但这里先给出用法错误更友好）。
 
@@ -536,7 +568,7 @@ def _missing_dest_message(args: argparse.Namespace) -> str | None:
 
 
 def _wait_replace_value_message(args: argparse.Namespace) -> str | None:
-    """取值护栏：`--wait-replace` 给了就必须是 0~60 的有限数字（T4-6.4.21）。
+    """取值护栏：`--wait-replace` 给了就必须是 `SECONDS_MIN`~`SECONDS_MAX` 的有限数字（T4-6.4.21）。
 
     为什么要在 `main()` 里再拦一次：`_seconds_arg` 只在 `parse_args` 那条路上生效。
     手工拼 `Namespace`、今后改从配置/环境变量注入、或测试替身给出的值都不经过它，
@@ -551,7 +583,8 @@ def _wait_replace_value_message(args: argparse.Namespace) -> str | None:
     if problem is None:
         return None
     return (
-        f"--wait-replace 取值非法（{problem}）。拒绝执行：按 0~60 秒给，或去掉该开关。"
+        f"--wait-replace 取值非法（{problem}）。拒绝执行：按 {seconds_range_text()}给，"
+        "或去掉该开关。"
     )
 
 

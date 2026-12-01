@@ -44,8 +44,7 @@ def _namespace(**overrides):
     [
         ("SECONDS_NOT_NUMBER", "不是数字（秒）"),
         ("SECONDS_NOT_FINITE", "必须是有限数字（秒）"),
-        ("SECONDS_OUT_OF_RANGE", "取值区间 0~60 秒"),
-        ("SECONDS_OVERFLOW", "取值区间 0~60 秒，收到超出浮点范围的整数"),
+        ("SECONDS_RANGE_TEXT", "0~60 秒"),
     ],
 )
 def test_message_constants_are_exact(name, expected):
@@ -58,11 +57,11 @@ def test_message_constants_are_exact(name, expected):
     [
         (True, f"{reg.SECONDS_NOT_NUMBER}：True"),
         ("abc", f"{reg.SECONDS_NOT_NUMBER}：'abc'"),
-        (-1, f"{reg.SECONDS_OUT_OF_RANGE}，收到 -1"),
-        (61.0, f"{reg.SECONDS_OUT_OF_RANGE}，收到 61.0"),
+        (-1, f"取值区间 {reg.seconds_range_text()}，收到 -1"),
+        (61.0, f"取值区间 {reg.seconds_range_text()}，收到 61.0"),
         (float("nan"), f"{reg.SECONDS_NOT_FINITE}：nan"),
         (float("inf"), f"{reg.SECONDS_NOT_FINITE}：inf"),
-        (10**309, reg.SECONDS_OVERFLOW),
+        (10**309, f"取值区间 {reg.seconds_range_text()}，收到超出浮点范围的整数"),
     ],
 )
 def test_runtime_guard_full_sentence(value, expected):
@@ -74,8 +73,8 @@ def test_runtime_guard_full_sentence(value, expected):
     "text, expected",
     [
         ("abc", f"{reg.SECONDS_NOT_NUMBER}：'abc'"),
-        ("-1", f"{reg.SECONDS_OUT_OF_RANGE}，收到 -1.0"),
-        ("61", f"{reg.SECONDS_OUT_OF_RANGE}，收到 61.0"),
+        ("-1", f"取值区间 {reg.seconds_range_text()}，收到 -1.0"),
+        ("61", f"取值区间 {reg.seconds_range_text()}，收到 61.0"),
         ("nan", f"{reg.SECONDS_NOT_FINITE}：nan"),
     ],
 )
@@ -130,7 +129,7 @@ def test_out_of_range_problem_carries_no_switch_prefix(value):
     problem = reg._seconds_problem(value)
 
     assert problem is not None
-    assert problem.startswith(reg.SECONDS_OUT_OF_RANGE)
+    assert problem.startswith(f"取值区间 {reg.seconds_range_text()}")
     assert "--wait-replace" not in problem
 
 
@@ -139,7 +138,7 @@ def test_cli_defers_switch_name_to_argparse(capsys):
     with pytest.raises(argparse.ArgumentTypeError) as ei:
         reg._seconds_arg("61")
 
-    assert str(ei.value) == f"{reg.SECONDS_OUT_OF_RANGE}，收到 61.0"
+    assert str(ei.value) == f"取值区间 {reg.seconds_range_text()}，收到 61.0"
     assert "--wait-replace" not in str(ei.value)
 
     with pytest.raises(SystemExit) as exit_info:
@@ -159,20 +158,22 @@ def test_both_out_of_range_branches_share_style():
     overflow = reg._seconds_problem(10**309)
 
     assert out_of_range is not None and overflow is not None
-    assert out_of_range.startswith(reg.SECONDS_OUT_OF_RANGE)
-    assert overflow.startswith(reg.SECONDS_OUT_OF_RANGE)
+    assert out_of_range.startswith(f"取值区间 {reg.seconds_range_text()}")
+    assert overflow.startswith(f"取值区间 {reg.seconds_range_text()}")
 
 
 def test_prefix_literals_appear_exactly_once_in_source():
-    """AC-7：AST 守卫 —— 四个前缀字面量在源码里各出现 1 次且是模块级常量赋值。
+    """AC-2/AC-7：AST 守卫 —— 前缀字面量各 1 次，且区间文案不许手写在任何字符串里。
 
-    这条用例防的是「把文案重新内联回某个函数」：内联会让计数变 2。
+    两件事一起锁：
+    1. `不是数字（秒）` / `必须是有限数字（秒）` 仍各由模块级常量定义 1 次（T4-6.4.23）；
+    2. 「0~60」不再出现在任何字符串常量里——区间文字只由 `seconds_range_text()` 从
+       `SECONDS_MIN`/`SECONDS_MAX` 派生（T4-6.4.44）。旧版这条用例锁的是
+       `SECONDS_OUT_OF_RANGE` / `SECONDS_OVERFLOW` 两个整句常量，它们已被删除。
     """
     expected = {
         "SECONDS_NOT_NUMBER": "不是数字（秒）",
         "SECONDS_NOT_FINITE": "必须是有限数字（秒）",
-        "SECONDS_OUT_OF_RANGE": "取值区间 0~60 秒",
-        "SECONDS_OVERFLOW": "取值区间 0~60 秒，收到超出浮点范围的整数",
     }
     tree = ast.parse(SRC.read_text(encoding="utf-8-sig"))
 
@@ -202,9 +203,85 @@ def test_prefix_literals_appear_exactly_once_in_source():
         # 重新内联的形态通常是 `f"{前缀}：{x}"` —— 前缀成了另一个字符串常量的**子串**，
         # 精确计数看不见它，所以这里额外禁止「别处再出现同一前缀」。
         #
-        # 例外：另一个常量的**完整值**里含本常量（T4-6.4.40 起 `SECONDS_OUT_OF_RANGE`
-        # 是 `SECONDS_OVERFLOW` 的前缀，这是设计上刻意的共享措辞，不是内联）。
         inlined = [
             v for v in literals if v != text and text in v and v not in expected.values()
         ]
         assert inlined == [], f"{name} 的文案被内联到了别处：{inlined}"
+
+    # 区间文案不许手写：**消息类**字符串常量（排除 docstring 这类散文）都不能含
+    # 「0~60」或「60 秒」。docstring 允许提到区间，但行为路径的文案必须派生。
+    docstrings = set()
+    for node in ast.walk(tree):
+        if isinstance(
+            node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+            doc = ast.get_docstring(node, clean=False)
+            if doc:
+                docstrings.add(doc)
+    handwritten = [
+        v for v in literals if ("0~60" in v or "60 秒" in v) and v not in docstrings
+    ]
+    assert handwritten == [], f"区间文案被手写了：{handwritten}"
+
+
+def test_bounds_are_the_only_hand_written_numbers():
+    """AC-1/AC-3：上下限各只定义一次，且派生函数默认返回「0~60 秒」。"""
+    assert reg.SECONDS_MIN == 0.0
+    assert reg.SECONDS_MAX == 60.0
+    assert reg.seconds_range_text() == "0~60 秒"
+    assert reg.SECONDS_RANGE_TEXT == "0~60 秒"
+
+
+def test_range_text_derives_from_bounds(monkeypatch):
+    """AC-1：文字由边界派生，不是写死的常量。"""
+    monkeypatch.setattr(reg, "SECONDS_MIN", 1.0)
+    monkeypatch.setattr(reg, "SECONDS_MAX", 30.0)
+    assert reg.seconds_range_text() == "1~30 秒"
+
+
+def test_upper_bound_change_moves_both_sentences(monkeypatch):
+    """AC-5：改 `SECONDS_MAX` 后，判定与两句文案同时变（不是导入时固化）。"""
+    monkeypatch.setattr(reg, "SECONDS_MAX", 59.0)
+
+    problem = reg._seconds_problem(60)
+    assert problem == "取值区间 0~59 秒，收到 60"
+    assert reg._seconds_problem(59) is None
+
+    message = reg._wait_replace_value_message(argparse.Namespace(wait_replace=60))
+    assert message is not None
+    assert "取值区间 0~59 秒，收到 60" in message
+    assert "按 0~59 秒给" in message
+
+
+def test_all_three_sentences_use_the_function():
+    """AC-4：越界句、溢出句、包装句都从 `seconds_range_text()` 取文字。"""
+    bound = reg.seconds_range_text()
+    out_of_range = reg._seconds_problem(61.0)
+    overflow = reg._seconds_problem(10**309)
+    wrapped = reg._wait_replace_value_message(argparse.Namespace(wait_replace=61))
+
+    assert out_of_range is not None and out_of_range.startswith(f"取值区间 {bound}")
+    assert overflow is not None and overflow.startswith(f"取值区间 {bound}")
+    assert wrapped is not None and f"按 {bound}给" in wrapped
+
+
+def test_help_text_keeps_head_wording() -> None:
+    """`--help` 里的区间必须与 T4-6.4.40 之后的逐字一致（评审 M1/M9）。
+
+    `--wait-replace` 的原句是「（秒，0~60；默认用库内 1s）。」——单位「秒」已在外层，
+    所以这里必须用不带单位的 `seconds_range_span()`。把带单位的 `seconds_range_text()`
+    塞进来会渲染成「（秒，0~60 秒；…）」：用户可见文字变了，而任何派生值断言都不会红。
+    """
+    help_text = reg._build_parser().format_help()
+
+    assert "（秒，0~60；默认用库内 1s）。" in help_text
+    assert "0~60 秒；" not in help_text
+
+
+def test_help_span_follows_bounds(monkeypatch) -> None:
+    """改了上限，`--help` 里那段区间也要跟着变（证明它不是手写的）。"""
+    monkeypatch.setattr(reg, "SECONDS_MAX", 90.0)
+
+    help_text = reg._build_parser().format_help()
+
+    assert "（秒，0~90；默认用库内 1s）。" in help_text
