@@ -478,6 +478,9 @@ class CompositeService:
                 results.append(entry)
             except Exception as e:
                 logger.error(f"组合 {group['id']} rebalance 失败: {e}", exc_info=True)
+                # S5 复审四轮发现 2：异常后必须 rollback，否则外部 session 正常退出
+                # 会把残留的 pending 资本/组状态 commit 掉。
+                await self.session.rollback()
                 results.append({"composite_group_id": group["id"], "status": "failed", "error": str(e)})
 
         _failed = [r for r in results if r.get("status") == "failed"]
@@ -652,7 +655,9 @@ class CompositeService:
                "now": datetime.now()})
 
         # 6. 写组合净值快照
-        await self._write_nav_snapshot(group, account_total, regime, new_allocation)
+        snapshot_error = await self._write_nav_snapshot(
+            group, account_total, regime, new_allocation,
+        )
 
         await self.session.commit()
         # 资金、组状态、净值一次性提交成功后，才同步 manager 内存
@@ -676,9 +681,13 @@ class CompositeService:
             verdict=verdict,
         )
 
-        return {"regime": regime, "allocation": new_allocation,
-                "account_total": account_total, "capital_changes": capital_changes,
-                "constraints": verdict.to_dict()}
+        _payload = {"regime": regime, "allocation": new_allocation,
+                    "account_total": account_total, "capital_changes": capital_changes,
+                    "constraints": verdict.to_dict()}
+        if snapshot_error:
+            # 显式暴露，不假装成功（快照失败不阻塞资金与组状态落地）
+            _payload["snapshot_error"] = snapshot_error
+        return _payload
 
     async def _emit_portfolio_event(
         self,
@@ -866,9 +875,16 @@ class CompositeService:
         )).fetchall()
         return [float(r[0]) for r in reversed(rows) if r and r[0] is not None]
 
-    async def _write_nav_snapshot(self, group, account_total, regime, allocation) -> None:
-        """写组合净值快照（composite_account_snapshots）。"""
+    async def _write_nav_snapshot(self, group, account_total, regime, allocation):
+        """写组合净值快照（composite_account_snapshots）。
+
+        返回 `None` 表示成功，否则返回错误字符串（调用方放进 `snapshot_error`，
+        不再静默吞掉 —— S5 复审四轮发现 4）。
+        """
         try:
+            # S5 复审四轮发现 1：资金是 ORM pending 变更（commit=False），
+            # 连接池 autoflush=False，不 flush 的话下面读到的 per_strategy 是旧值。
+            await self.session.flush()
             per_strategy = {}
             for cfg in group["strategy_ids"]:
                 per_strategy[cfg["strategy_id"]] = await self._get_strategy_allocated(cfg["strategy_id"])
@@ -928,6 +944,8 @@ class CompositeService:
             })
         except Exception as e:
             logger.warning(f"组合净值快照写入失败(非致命): {e}")
+            return str(e)
+        return None
 
     # =========================================================================
     # Helpers

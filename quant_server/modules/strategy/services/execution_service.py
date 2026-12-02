@@ -433,7 +433,11 @@ class ExecutionService:
             _guard = _dev_lifecycle_guard(strategy)
             if _guard:
                 return _guard
-            if not internal and getattr(strategy, "user_id", None) != (user_id or ""):
+            # 归属：非 internal 时 user_id 必须非空且与策略属主一致 ——
+            # 「两边都为空」不再放行（S5 复审四轮发现 3）。
+            if not internal and (
+                not user_id or getattr(strategy, "user_id", None) != user_id
+            ):
                 return {
                     "success": False,
                     "error": "无权修改此策略",

@@ -319,3 +319,14 @@ def test_put_status_rejected_in_dev(as_dev):
     )
     assert r["success"] is False
     assert r["error_code"] == ErrorCode.DEV_PROD_READONLY
+
+
+def test_update_allocated_capital_both_empty_rejected(as_dev):
+    """S5 复审四轮：策略属主与入参都为空也不能放行（漏传 user_id 即越权）。"""
+    import asyncio
+
+    es = _exec_svc(_strat(status="paused", user_id=""))
+    r = asyncio.run(es.update_allocated_capital("s-1", 5000))
+    assert r["success"] is False
+    assert r["error_code"] == ErrorCode.STRATEGY_NOT_FOUND
+    assert es.session.committed == 0

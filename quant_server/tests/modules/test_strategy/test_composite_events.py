@@ -581,3 +581,64 @@ def test_daily_rebalance_marks_failed(monkeypatch):
 
     assert out["failed"] == 1
     assert out["results"][0]["status"] == "failed"
+
+class _SnapSession:
+    """记录 flush 与查询顺序的最小 session。"""
+
+    def __init__(self):
+        self.order = []
+
+    async def flush(self):
+        self.order.append("flush")
+
+    async def execute(self, stmt, params=None):
+        self.order.append(str(stmt).strip().split()[0].upper())
+
+        class _R:
+            def first(self):
+                return (0,)
+
+            def fetchall(self):
+                return []
+
+        return _R()
+
+
+def test_nav_snapshot_flushes_pending_capital(monkeypatch):
+    """S5 复审四轮发现 1：commit=False 的 pending 资本必须先 flush，快照才读到新值。"""
+    svc = object.__new__(cs.CompositeService)
+    svc.session = _SnapSession()
+
+    async def _alloc(_sid):
+        return 123.0
+
+    svc._get_strategy_allocated = _alloc
+    group = {"id": "g1", "strategy_ids": [{"strategy_id": "s1", "allocator_id": "a1"}]}
+
+    err = _run(svc._write_nav_snapshot(group, 100_000.0, 1, {"a1": 1.0}))
+
+    assert err is None
+    assert svc.session.order[0] == "flush"
+
+
+def test_rebalance_router_maps_abort_to_409(monkeypatch):
+    """S5 复审四轮发现 1：调仓中止不得回 200「完成」。"""
+    from fastapi import HTTPException
+
+    import importlib
+
+    cr = importlib.import_module("api.routers.composite_router")
+
+    class _Svc:
+        async def rebalance(self, group_id):
+            return {"success": False, "error": "部分策略资金写入失败，已中止组合状态更新"}
+
+    monkeypatch.setattr(cr, "_get_service", lambda _db: _Svc())
+
+    with pytest.raises(HTTPException) as ei:
+        _run(cr.rebalance_composite(
+            request=type("R", (), {"composite_group_id": "g1"})(),
+            current_user={"id": "u1"},
+            db=None,
+        ))
+    assert ei.value.status_code == 409
