@@ -85,3 +85,6 @@ quant_server/pytest-of-Administrator/
 .claude/current_scope.txt
 .claude/scope_baseline.txt
 quant_web/.vitest-tmp/
+
+# 汇报/演示产物（dsh-ppt 三件套，不入库）
+deliverables/

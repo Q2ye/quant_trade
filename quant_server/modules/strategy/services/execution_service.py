@@ -37,6 +37,32 @@ from shared.database.repositories import TradeRepository
 logger = logging.getLogger(__name__)
 
 
+def _dev_lifecycle_guard(strategy) -> Optional[Dict[str, Any]]:
+    """F2（S5 评审）：dev 环境禁止对「生产在跑」实例做生命周期写操作。
+
+    只认 `status == running`：`start/stop/pause/resume` 都会直接改写共享
+    `strategies.status`，dev 一停就把生产实例的状态写歪。
+
+    `run_mode=live` 的草稿/停止态**不在这里拦** —— 那条由
+    `env_guard.can_run_live` 走 `LIVE_PRODUCTION_ONLY`（403），
+    两套判据不抢同一语义（否则 dev 里正常的 live 冒烟会被改成 409）。
+    """
+    from modules.strategy.services.strategy_service import _is_dev_env
+
+    if not _is_dev_env():
+        return None
+    if str(getattr(strategy, "status", "") or "") != "running":
+        return None
+    logger.warning(
+        f"[dev 守卫] 拒绝对生产在跑策略的生命周期写操作: {getattr(strategy, 'id', '?')}"
+    )
+    return {
+        "success": False,
+        "error": "生产在跑策略在开发环境为只读，不可启动/停止/暂停/恢复",
+        "error_code": ErrorCode.DEV_PROD_READONLY,
+    }
+
+
 class ExecutionService:
     """
     策略执行服务
@@ -195,6 +221,12 @@ class ExecutionService:
                     "error": f"策略 {strategy_id} 不存在",
                     "error_code": ErrorCode.STRATEGY_NOT_FOUND,
                 }
+
+            # F2（S5 评审）：dev 环境不得对生产在跑实例做生命周期写操作
+            # —— 共享 `strategies.status`，start/stop/pause/resume 都会直接写它。
+            _guard = _dev_lifecycle_guard(strategy)
+            if _guard:
+                return _guard
 
             if strategy.user_id != user_id:
                 return {
@@ -430,6 +462,12 @@ class ExecutionService:
                     "error_code": ErrorCode.STRATEGY_NOT_FOUND,
                 }
 
+            # F2（S5 评审）：dev 环境不得对生产在跑实例做生命周期写操作
+            # —— 共享 `strategies.status`，start/stop/pause/resume 都会直接写它。
+            _guard = _dev_lifecycle_guard(strategy)
+            if _guard:
+                return _guard
+
             if strategy.user_id != user_id:
                 return {
                     "success": False,
@@ -528,6 +566,12 @@ class ExecutionService:
                     "error": f"策略 {strategy_id} 不存在",
                 }
 
+            # F2（S5 评审）：dev 环境不得对生产在跑实例做生命周期写操作
+            # —— 共享 `strategies.status`，start/stop/pause/resume 都会直接写它。
+            _guard = _dev_lifecycle_guard(strategy)
+            if _guard:
+                return _guard
+
             if strategy.user_id != user_id:
                 return {
                     "success": False,
@@ -599,6 +643,12 @@ class ExecutionService:
                     "success": False,
                     "error": f"策略 {strategy_id} 不存在",
                 }
+
+            # F2（S5 评审）：dev 环境不得对生产在跑实例做生命周期写操作
+            # —— 共享 `strategies.status`，start/stop/pause/resume 都会直接写它。
+            _guard = _dev_lifecycle_guard(strategy)
+            if _guard:
+                return _guard
 
             if strategy.user_id != user_id:
                 return {

@@ -52,16 +52,14 @@ def _dev_force_backtest(run_mode: str) -> str:
 def _is_dev_env() -> bool:
 	"""当前进程是否 development 环境（REQ-20261122-share-strategy-config 写守卫用）。
 
-	生产环境恒返回 False → 守卫完全不介入，行为与现状一致。
+	F3（S5 评审）：与 `modules.strategy.utils.env_guard.can_run_live` **同一判据**
+	（`ENVIRONMENT`，由 `main.py --mode` 对齐写入），不再另读 `config.settings`，
+	避免两处判定分歧导致守卫被静默关闭。非 production（含未知/测试值）一律按
+	开发处理 —— 共享策略表下宁可只读，也不放过一次写。
 	"""
-	try:
-		from shared.config.config_manager import config
-		_env = getattr(config.settings, "ENVIRONMENT", None)
-		_env = getattr(_env, "value", _env)
-		return str(_env).lower() == "development"
-	except Exception as e:  # noqa: BLE001 — 环境判定失败按生产处理（fail-closed 到现状）
-		logging.getLogger(__name__).warning(f"环境判定失败，按生产处理: {e}")
-		return False
+	from modules.strategy.utils.env_guard import normalize_environment
+
+	return normalize_environment() != "production"
 
 logger = logging.getLogger(__name__)
 

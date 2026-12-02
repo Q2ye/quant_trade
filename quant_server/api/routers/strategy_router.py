@@ -644,6 +644,13 @@ async def start_strategy_api (
 			event_engine=event_engine,
 		)
 
+		# REQ-20261122-share-strategy-config：dev 启停生产在跑实例 → 409
+		if _result_error_code(result) == ErrorCode.DEV_PROD_READONLY:
+			raise HTTPException(
+				status_code=status.HTTP_409_CONFLICT,
+				detail=result.get("error") or "生产在跑策略在开发环境为只读",
+			)
+
 		# 2026-11-08：live 仅 production 可启动 → 403（不落 500）
 		if _result_error_code(result) == ErrorCode.LIVE_PRODUCTION_ONLY:
 			raise HTTPException(
@@ -714,6 +721,13 @@ async def stop_strategy_api (
 			force=force,
 			event_engine=event_engine,
 		)
+
+		# REQ-20261122-share-strategy-config：dev 停生产在跑实例 → 409
+		if _result_error_code(result) == ErrorCode.DEV_PROD_READONLY:
+			raise HTTPException(
+				status_code=status.HTTP_409_CONFLICT,
+				detail=result.get("error") or "生产在跑策略在开发环境为只读",
+			)
 
 		return result
 
@@ -921,6 +935,13 @@ async def pause_strategy_api (
 			event_engine=event_engine,
 		)
 
+		# REQ-20261122-share-strategy-config：dev 暂停生产在跑实例 → 409
+		if _result_error_code(result) == ErrorCode.DEV_PROD_READONLY:
+			raise HTTPException(
+				status_code=status.HTTP_409_CONFLICT,
+				detail=result.get("error") or "生产在跑策略在开发环境为只读",
+			)
+
 		return result
 
 	except HTTPException:
@@ -966,6 +987,13 @@ async def resume_strategy_api (
 			user_id=current_user.get("id"),
 			event_engine=event_engine,
 		)
+
+		# REQ-20261122-share-strategy-config：dev 恢复生产在跑实例 → 409
+		if _result_error_code(result) == ErrorCode.DEV_PROD_READONLY:
+			raise HTTPException(
+				status_code=status.HTTP_409_CONFLICT,
+				detail=result.get("error") or "生产在跑策略在开发环境为只读",
+			)
 
 		# 2026-11-08：live 仅 production 可恢复 → 403
 		if _result_error_code(result) == ErrorCode.LIVE_PRODUCTION_ONLY:

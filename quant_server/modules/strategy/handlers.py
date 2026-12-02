@@ -545,6 +545,7 @@ class StrategyHandler:
 			user_id: str
 	) -> Dict[str, Any]:
 		"""暂停策略"""
+		await self._dev_lifecycle_guard(strategy_id)
 		try:
 			return await self.execution_service.pause_strategy(
 				strategy_id=strategy_id,
@@ -559,6 +560,7 @@ class StrategyHandler:
 			user_id: str
 	) -> Dict[str, Any]:
 		"""恢复策略"""
+		await self._dev_lifecycle_guard(strategy_id)
 		try:
 			return await self.execution_service.resume_strategy(
 				strategy_id=strategy_id,
