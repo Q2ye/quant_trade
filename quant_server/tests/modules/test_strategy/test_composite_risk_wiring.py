@@ -80,7 +80,7 @@ class _RecordingExecService:
     def __init__(self, session):
         self.session = session
 
-    async def update_allocated_capital(self, sid, target, user_id="", internal=False):
+    async def update_allocated_capital(self, sid, target, user_id="", internal=False, commit=True):
         _RecordingExecService.calls.append((sid, target))
         return {"success": True, "new_capital": target}
 

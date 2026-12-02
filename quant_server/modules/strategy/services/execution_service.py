@@ -407,9 +407,13 @@ class ExecutionService:
 
     async def update_allocated_capital(
             self, strategy_id: str, new_capital: float, user_id: str = "",
-            internal: bool = False,
+            internal: bool = False, commit: bool = True,
     ) -> Dict[str, Any]:
-        """运行时调整策略的 allocated_capital。"""
+        """运行时调整策略的 allocated_capital。
+
+        ``commit=False`` 供组合调仓使用：多笔资本写入 + 组合状态/净值在同一事务内
+        统一提交，任一失败可整体回滚（S5 复审三轮发现 2）。
+        """
         try:
             strategy = await self.strategy_repo.get_by_id(strategy_id)
             if not strategy:
@@ -439,7 +443,8 @@ class ExecutionService:
             old_capital = float(getattr(strategy, "allocated_capital", 0) or 0)
             strategy.allocated_capital = new_capital
             strategy.updated_at = datetime.now()
-            await self.session.commit()
+            if commit:
+                await self.session.commit()
 
             logger.info(
                 f"策略 {strategy_id} allocated_capital: {old_capital:,.0f} -> {new_capital:,.0f}"

@@ -462,13 +462,17 @@ class StrategyService:
 				#    会把 dev 正常保存名称/代码误判成 409。
 				_current_status = getattr(strategy, "status", None)
 				_current_status = getattr(_current_status, "value", _current_status)
-				if _is_dev_env() and status.value != _current_status:
-					return {
-						"success": False,
-						"error": "开发环境不支持直接修改策略状态，请用启动/停止/暂停/恢复接口",
-						"error_code": ErrorCode.DEV_PROD_READONLY
-					}
-				update_data["status"] = status.value # type: ignore
+				if status.value != _current_status:
+					# 只有真的变更才落库：未变化时连写入都不做，避免 dev 保存名称/代码
+					# 顺手把共享 status 写回去（TOCTOU：读到 paused 后生产启动为 running，
+					# dev 保存会覆盖成 paused —— S5 复审三轮发现 3）。
+					if _is_dev_env():
+						return {
+							"success": False,
+							"error": "开发环境不支持直接修改策略状态，请用启动/停止/暂停/恢复接口",
+							"error_code": ErrorCode.DEV_PROD_READONLY
+						}
+					update_data["status"] = status.value # type: ignore
 
 			await self.strategy_repo.update(strategy_id, update_data)
 

@@ -423,7 +423,7 @@ class CompositeService:
         """
         prev_allocation = (await self.get_group(group_id)).get("current_allocation") or {}
         result = await self._rebalance_one_group(group_id)
-        return {
+        payload = {
             "composite_group_id": group_id,
             "regime": result.get("regime", 1),
             "previous_allocation": prev_allocation,
@@ -433,6 +433,12 @@ class CompositeService:
             # 手动 rebalance 也要能看到熔断/缩放原因（评审 F9）
             "constraints": result.get("constraints"),
         }
+        # S5 复审三轮发现 1：失败必须向上传播，不能包装成“Rebalance 完成”。
+        if result.get("success") is False:
+            payload["success"] = False
+            payload["error"] = result.get("error")
+            payload["failed_capital_writes"] = result.get("failed_capital_writes", [])
+        return payload
 
     # =========================================================================
     # v6.13: 组合每日自动 rebalance（共享账户资金池 + CSI500 regime + 同步 context）
@@ -466,13 +472,24 @@ class CompositeService:
         for group in active:
             try:
                 r = await self._rebalance_one_group(group["id"])
-                results.append({"composite_group_id": group["id"], "status": "success", **r})
+                entry = {"composite_group_id": group["id"], **r}
+                # S5 复审三轮发现 1：_rebalance_one_group 返回 success=False 时必须标 failed。
+                entry["status"] = "failed" if r.get("success") is False else "success"
+                results.append(entry)
             except Exception as e:
                 logger.error(f"组合 {group['id']} rebalance 失败: {e}", exc_info=True)
                 results.append({"composite_group_id": group["id"], "status": "failed", "error": str(e)})
 
-        logger.info(f"组合每日 rebalance 完成: {len(results)} 个组合")
-        return {"processed": len(results), "results": results}
+        _failed = [r for r in results if r.get("status") == "failed"]
+        if _failed:
+            logger.error(
+                "组合每日 rebalance：%d 个组合成功、%d 个失败 %s",
+                len(results) - len(_failed), len(_failed),
+                [r.get("composite_group_id") for r in _failed],
+            )
+        else:
+            logger.info(f"组合每日 rebalance 完成: {len(results)} 个组合")
+        return {"processed": len(results), "failed": len(_failed), "results": results}
 
     async def _rebalance_one_group(self, group_id: str) -> Dict:
         """单个组合 rebalance：
@@ -593,7 +610,7 @@ class CompositeService:
                 write_floor > 0 or abs(target - current) > 0
             ):
                 write_res = await exec_svc.update_allocated_capital(
-                    sid, target, internal=True,
+                    sid, target, internal=True, commit=False,
                 )
                 if not write_res.get("success"):
                     failed_writes.append({
@@ -608,8 +625,6 @@ class CompositeService:
                         group_id, sid, write_res.get("error"),
                     )
                     continue
-                if self.strategy_manager:
-                    self.strategy_manager.update_strategy_capital(sid, target)
                 capital_changes.append({
                     "strategy_id": sid, "allocator_id": aid,
                     "old_capital": current, "new_capital": target, "weight": weight,
@@ -640,6 +655,13 @@ class CompositeService:
         await self._write_nav_snapshot(group, account_total, regime, new_allocation)
 
         await self.session.commit()
+        # 资金、组状态、净值一次性提交成功后，才同步 manager 内存
+        #（提前同步会在回滚后留下“内存已改、库里没改”的漂移）。
+        if self.strategy_manager:
+            for _chg in capital_changes:
+                self.strategy_manager.update_strategy_capital(
+                    _chg["strategy_id"], _chg["new_capital"],
+                )
         logger.info(f"组合 {group_id} rebalance: regime={regime}, alloc={new_allocation}, total={account_total:,.0f}")
 
         # 7. 组合调仓事件广播（17 号 §8-9 / T6-5）：资金已落库之后才发，

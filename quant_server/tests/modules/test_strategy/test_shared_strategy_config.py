@@ -252,6 +252,17 @@ def test_update_allocated_capital_internal_call_ok(as_dev):
     assert es.session.committed == 1
 
 
+def test_update_allocated_capital_empty_user_id_rejected(as_dev):
+    """S5 复审三轮：非 internal 且没有 user_id（漏传）→ 不因两边都空而放行。"""
+    import asyncio
+
+    es = _exec_svc(_strat(status="paused", user_id=None))
+    r = asyncio.run(es.update_allocated_capital("s-1", 5000))
+    assert r["success"] is False
+    assert r["error_code"] == ErrorCode.STRATEGY_NOT_FOUND
+    assert es.session.committed == 0
+
+
 def test_put_status_unchanged_allowed_in_dev(as_dev):
     """S5 复审二轮：前端保存每次回传当前 status，dev 不得因此误拒正常编辑。"""
     import asyncio
@@ -267,10 +278,13 @@ def test_put_status_unchanged_allowed_in_dev(as_dev):
             pass
 
     class _Repo:
+        written = {}
+
         async def get_by_id(self, sid):
             return _strat(status="paused", user_id="u-1")
 
         async def update(self, sid, data):
+            _Repo.written = dict(data)
             return True
 
     s = StrategyService.__new__(StrategyService)
@@ -283,6 +297,8 @@ def test_put_status_unchanged_allowed_in_dev(as_dev):
         )
     )
     assert r["success"] is True, r
+    # 未变化时连 status 都不写：否则 dev 保存会把共享表 status 覆盖回旧值（TOCTOU）
+    assert "status" not in _Repo.written
 
 
 def test_put_status_rejected_in_dev(as_dev):

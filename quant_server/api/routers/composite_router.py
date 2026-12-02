@@ -239,7 +239,15 @@ async def rebalance_composite(
 	try:
 		svc = _get_service(db)
 		result = await svc.rebalance(group_id=request.composite_group_id)
+		# S5 复审：组合调仓中止（如资金写入被守卫拦下）不得回 200「完成」
+		if result.get("success") is False:
+			raise HTTPException(
+				status_code=status.HTTP_409_CONFLICT,
+				detail=result.get("error") or "Rebalance 已中止",
+			)
 		return success_response(data=result, message="Rebalance 完成")
+	except HTTPException:
+		raise
 	except ValueError as e:
 		raise HTTPException(status_code=400, detail=str(e))
 	except Exception as e:

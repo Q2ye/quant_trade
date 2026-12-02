@@ -178,7 +178,7 @@ class _RecordingExecService:
     def __init__(self, session):
         self.session = session
 
-    async def update_allocated_capital(self, sid, target, user_id="", internal=False):
+    async def update_allocated_capital(self, sid, target, user_id="", internal=False, commit=True):
         if sid in _RecordingExecService.fail_ids:
             return {
                 "success": False,
@@ -556,3 +556,28 @@ def test_rebalance_aborts_when_capital_write_fails(monkeypatch):
     assert not any("UPDATE composite_groups" in sql for sql, _ in svc.session.calls)
     assert "commit" not in svc.session.order
     assert engine.events == []
+
+def test_public_rebalance_propagates_failure(monkeypatch):
+    """S5 复审三轮：手动 rebalance 包装不得把 success=False 洗成「完成」。"""
+    svc = _make_service(monkeypatch)
+    _RecordingExecService.fail_ids = {"s_def"}
+
+    out = _run(svc.rebalance("g1"))
+
+    assert out["success"] is False
+    assert out["failed_capital_writes"]
+
+
+def test_daily_rebalance_marks_failed(monkeypatch):
+    """S5 复审三轮：日终任务必须按 success 标 failed，不能一律 success。"""
+    svc = _make_service(monkeypatch, event_engine=_RecordingEventEngine())
+    _RecordingExecService.fail_ids = {"s_atk"}
+
+    async def _groups():
+        return [{"id": "g1", "status": "active", "account_id": None}]
+
+    svc.list_groups = _groups
+    out = _run(svc.run_daily_rebalance())
+
+    assert out["failed"] == 1
+    assert out["results"][0]["status"] == "failed"

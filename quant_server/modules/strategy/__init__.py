@@ -105,7 +105,14 @@ async def run_composite_rebalance_task(today=None, *, main_engine, event_engine)
         async with sm.get_session() as _cs:
             svc = _build_composite_service(_cs, strategy_mgr, event_engine)
             result = await svc.run_daily_rebalance()
-            logger.info("组合每日 rebalance 完成: %s", result.get("processed", 0))
+            # S5 复审三轮发现 1：有组合失败时不能打「完成」。
+            if result.get("failed"):
+                logger.error(
+                    "组合每日 rebalance 部分失败: %s 个失败 / %s 个处理",
+                    result["failed"], result.get("processed", 0),
+                )
+            else:
+                logger.info("组合每日 rebalance 完成: %s", result.get("processed", 0))
     except Exception as e:
         logger.warning("组合每日 rebalance 失败（非致命）: %s", e)
 
