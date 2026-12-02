@@ -15,8 +15,11 @@ from modules.strategy.constants import ErrorCode
 from modules.strategy.services import strategy_service as svc
 
 
-def _strat(status: str = "draft", run_mode: str = "backtest"):
-    return SimpleNamespace(id="s-1", status=status, run_mode=run_mode)
+def _strat(status: str = "draft", run_mode: str = "backtest", user_id: str = "u-1"):
+    return SimpleNamespace(
+        id="s-1", status=status, run_mode=run_mode, user_id=user_id,
+        allocated_capital=0.0,
+    )
 
 
 @pytest.fixture
@@ -187,15 +190,73 @@ def test_lifecycle_guard_narrowed_to_running(as_dev):
     assert _dev_lifecycle_guard(_strat(status="draft", run_mode="backtest")) is None
 
 
-def test_execution_service_allows_draft_in_dev(as_dev):
-    """F2 回归：dev 对自己的 draft 策略照常启停（守卫不误伤）。"""
+class _Session:
+    """最小 session 替身：只记录 commit 次数。"""
+
+    def __init__(self):
+        self.committed = 0
+
+    async def commit(self):
+        self.committed += 1
+
+    async def rollback(self):
+        pass
+
+
+def _exec_svc(strategy):
+    es = _exec_service(strategy)
+    es.session = _Session()
+    return es
+
+
+def test_update_allocated_capital_blocked_when_running_in_dev(as_dev):
+    """S5 复审：allocated_capital 也在共享三表里，dev 不得改生产在跑实例。"""
     import asyncio
 
-    es = _exec_service(_strat(status="draft", run_mode="backtest"))
-    # 守卫放行后进入正常流程，因替身缺其它依赖会抛错；
-    # 只要不是 DEV_PROD_READONLY 即证明未被守卫拦截。
-    try:
-        r = asyncio.run(es.start_strategy("s-1", "u-1"))
-    except Exception:
-        return
-    assert r.get("error_code") != ErrorCode.DEV_PROD_READONLY
+    es = _exec_svc(_strat(status="running", user_id="u-1"))
+    r = asyncio.run(es.update_allocated_capital("s-1", 5000, "u-1"))
+    assert r["success"] is False
+    assert r["error_code"] == ErrorCode.DEV_PROD_READONLY
+    assert es.session.committed == 0
+
+
+def test_update_allocated_capital_requires_owner(as_dev):
+    """S5 复审：HTTP 入口带 user_id 时必须校验归属（此前完全忽略入参）。"""
+    import asyncio
+
+    es = _exec_svc(_strat(status="paused", user_id="prod-owner"))
+    r = asyncio.run(es.update_allocated_capital("s-1", 5000, "dev-user"))
+    assert r["success"] is False
+    assert r["error_code"] == ErrorCode.STRATEGY_NOT_FOUND
+    assert es.session.committed == 0
+
+
+def test_update_allocated_capital_own_strategy_ok(as_dev):
+    """守卫不误伤：dev 改自己的非运行策略照常成功。"""
+    import asyncio
+
+    es = _exec_svc(_strat(status="paused", user_id="u-1"))
+    r = asyncio.run(es.update_allocated_capital("s-1", 5000, "u-1"))
+    assert r["success"] is True
+    assert r["new_capital"] == 5000
+    assert es.session.committed == 1
+
+
+def test_put_status_rejected_in_dev(as_dev):
+    """S5 复审：PUT /strategies/{id} 的 status 旁路 —— dev 一律拒绝改状态。"""
+    import asyncio
+
+    from modules.strategy.constants import StrategyLifecycleStatus
+    from modules.strategy.services.strategy_service import StrategyService
+
+    class _Repo:
+        async def get_by_id(self, sid):
+            return _strat(status="paused", user_id="u-1")
+
+    s = StrategyService.__new__(StrategyService)
+    s.strategy_repo = _Repo()
+    r = asyncio.run(
+        s.update_strategy("s-1", "u-1", status=StrategyLifecycleStatus.RUNNING)
+    )
+    assert r["success"] is False
+    assert r["error_code"] == ErrorCode.DEV_PROD_READONLY

@@ -13,19 +13,11 @@
 
 from __future__ import annotations
 
-import os
 from typing import Any, Optional
 
-
-def normalize_environment(env: Optional[str] = None) -> str:
-    raw = env if env is not None else os.getenv("ENVIRONMENT", "development")
-    # 兼容 Environment 枚举（str Enum 的 str() 不是 value）
-    raw = getattr(raw, "value", raw)
-    return (str(raw or "").strip().lower()) or "development"
-
-
-def is_production_env(env: Optional[str] = None) -> bool:
-    return normalize_environment(env) == "production"
+# 环境口径下沉到 shared（modules 之间不得互相 import，monitor 也要用同一判据）。
+# 这里只做 re-export，保持既有 import 路径 `modules.strategy.utils.env_guard` 不变。
+from shared.utils.env_context import is_production_env, normalize_environment
 
 
 def normalize_run_mode(run_mode: Any) -> str:

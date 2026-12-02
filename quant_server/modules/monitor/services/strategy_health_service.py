@@ -29,6 +29,7 @@ from shared.database.repositories.strategy.signal.signal_repo import (
     SignalRepository,
 )
 from shared.database.repositories.types import RepositoryError
+from shared.utils.env_context import is_production_env
 
 from modules.monitor.services.strategy_degrade_rules import (
     DECL_DESIGN_MDD,
@@ -205,6 +206,17 @@ class StrategyHealthService:
 				continue
 
 			actions = [r["action"] for r in rules]
+
+			# S5 复审（2026-12-02）：巡检对象是**共享表**里 `status='running'` 的策略，
+			# dev 进程的降级会直接改写生产实例状态。开发环境一律只读、只登记跳过
+			# （不写库、不发 paused 事件），避免 dev 把生产策略判成 paused。
+			if not is_production_env():
+				skipped.append({
+					"strategy_id": strategy_id,
+					"reason": "开发环境只读：不写共享策略状态（降级动作跳过）",
+					"actions": actions,
+				})
+				continue
 			# 逐策略隔离：一个实例失败（策略被并发删除等）不能拖垮整轮。
 			# ⚠️ 但 DB 级失败（`RepositoryError`）已被 `BaseRepository.update` 内部
 			#    `await session.rollback()` 回滚**整个事务**——此时先前成功的写已失效，

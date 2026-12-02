@@ -454,6 +454,15 @@ class StrategyService:
 				update_data["code"] = code # type: ignore
 
 			if status:
+				# F2 补充（S5 复审 2026-12-02）：dev 直接 PUT status 会绕过 start/stop 的
+				# 准入校验、strategy_runs 记录与事件发布，且能把生产 paused 实例翻成
+				# running —— 开发环境一律拒绝改状态，生命周期只走四个专用端点。
+				if _is_dev_env():
+					return {
+						"success": False,
+						"error": "开发环境不支持直接修改策略状态，请用启动/停止/暂停/恢复接口",
+						"error_code": ErrorCode.DEV_PROD_READONLY
+					}
 				update_data["status"] = status.value # type: ignore
 
 			await self.strategy_repo.update(strategy_id, update_data)

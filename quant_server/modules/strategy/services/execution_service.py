@@ -421,6 +421,20 @@ class ExecutionService:
             if new_capital < 0:
                 return {"success": False, "error": "allocated_capital 不能为负数"}
 
+            # F2 补充（S5 复审 2026-12-02）：allocated_capital 与 status 同属共享三表，
+            # dev 同样不得改「生产在跑」实例；HTTP 路径还会带 user_id，需校验归属。
+            # 内部调用（组合调仓 ``update_allocated_capital(sid, target)``）不传 user_id，
+            # 由进程自身环境保证，不做归属判断。
+            _guard = _dev_lifecycle_guard(strategy)
+            if _guard:
+                return _guard
+            if user_id and getattr(strategy, "user_id", None) != user_id:
+                return {
+                    "success": False,
+                    "error": "无权修改此策略",
+                    "error_code": ErrorCode.STRATEGY_NOT_FOUND,
+                }
+
             old_capital = float(getattr(strategy, "allocated_capital", 0) or 0)
             strategy.allocated_capital = new_capital
             strategy.updated_at = datetime.now()

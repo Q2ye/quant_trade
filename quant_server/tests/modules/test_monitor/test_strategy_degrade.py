@@ -17,10 +17,22 @@ import pytest
 
 from modules.monitor.engines.business_monitor import BusinessMonitorEngine
 from modules.monitor.services import strategy_degrade_rules as rules
+from modules.monitor.services import strategy_health_service as _shs
 from modules.monitor.services.strategy_health_service import (
     STRATEGY_DEGRADED_EVENT,
     StrategyHealthService,
 )
+
+
+@pytest.fixture(autouse=True)
+def _as_production(monkeypatch):
+    """降级写库默认按生产语义验证（dev 只读行为由 `test_apply_degrade_skips_write_in_dev` 覆盖）。
+
+    S5 复审（2026-12-02）加入「dev 不写共享 strategies.status」守卫后，
+    测试进程默认 `ENVIRONMENT` 为空 → 归一为 development，会把写库用例全部跳过；
+    故此处显式钉成生产，保持既有用例语义不变。
+    """
+    monkeypatch.setattr(_shs, "is_production_env", lambda: True)
 
 
 def _health(**metrics):
@@ -244,6 +256,21 @@ def test_apply_degrade_pauses_and_builds_alert():
     assert outcome["alerts"][0]["event_type"] == STRATEGY_DEGRADED_EVENT
     assert outcome["alerts"][0]["level"] == rules.LEVEL_CRITICAL
     assert outcome["skipped"] == []
+
+
+def test_apply_degrade_skips_write_in_dev(monkeypatch):
+    """S5 复审：dev 进程巡检的是共享表里的生产 running 实例，不得写 paused。"""
+    monkeypatch.setattr(_shs, "is_production_env", lambda: False)
+    repo = _FakeRepo()
+    outcome = asyncio.run(
+        StrategyHealthService.apply_degrade(None, [_degraded_result()], repository=repo)
+    )
+    assert repo.calls == []
+    assert outcome["degraded"] == []
+    assert outcome["alerts"] == []
+    assert outcome["skipped"][0]["strategy_id"] == "s1"
+    assert "开发环境只读" in outcome["skipped"][0]["reason"]
+    assert outcome["skipped"][0]["actions"] == [rules.DEGRADE_TO_S1]
 
 
 def test_apply_degrade_ignores_alert_only():
