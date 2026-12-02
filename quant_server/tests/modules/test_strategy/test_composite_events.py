@@ -642,3 +642,20 @@ def test_rebalance_router_maps_abort_to_409(monkeypatch):
             db=None,
         ))
     assert ei.value.status_code == 409
+
+def test_rebalance_payload_carries_snapshot_error(monkeypatch):
+    """S5 复审四轮建议 1：手动 rebalance 也要能看到快照失败。"""
+    svc = object.__new__(cs.CompositeService)
+
+    async def _group(_gid):
+        return {"success": True, "regime": 1, "allocation": {}, "snapshot_error": "disk full"}
+
+    async def _get(_gid):
+        return {"current_allocation": {}}
+
+    svc._rebalance_one_group = _group
+    svc.get_group = _get
+
+    payload = _run(svc.rebalance("g1"))
+
+    assert payload["snapshot_error"] == "disk full"

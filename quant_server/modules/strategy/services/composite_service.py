@@ -438,6 +438,9 @@ class CompositeService:
             payload["success"] = False
             payload["error"] = result.get("error")
             payload["failed_capital_writes"] = result.get("failed_capital_writes", [])
+        # S5 复审四轮建议 1：快照失败也要让手动 HTTP 路径看得见（否则只回 200「完成」）。
+        if result.get("snapshot_error"):
+            payload["snapshot_error"] = result["snapshot_error"]
         return payload
 
     # =========================================================================
