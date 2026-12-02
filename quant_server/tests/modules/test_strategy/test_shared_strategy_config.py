@@ -242,6 +242,49 @@ def test_update_allocated_capital_own_strategy_ok(as_dev):
     assert es.session.committed == 1
 
 
+def test_update_allocated_capital_internal_call_ok(as_dev):
+    """S5 复审二轮：组合内部调仓用显式 internal 标记，不靠空 user_id 哨兵。"""
+    import asyncio
+
+    es = _exec_svc(_strat(status="paused", user_id="prod-owner"))
+    r = asyncio.run(es.update_allocated_capital("s-1", 5000, internal=True))
+    assert r["success"] is True
+    assert es.session.committed == 1
+
+
+def test_put_status_unchanged_allowed_in_dev(as_dev):
+    """S5 复审二轮：前端保存每次回传当前 status，dev 不得因此误拒正常编辑。"""
+    import asyncio
+
+    from modules.strategy.constants import StrategyLifecycleStatus
+    from modules.strategy.services.strategy_service import StrategyService
+
+    class _Session:
+        async def commit(self):
+            pass
+
+        async def rollback(self):
+            pass
+
+    class _Repo:
+        async def get_by_id(self, sid):
+            return _strat(status="paused", user_id="u-1")
+
+        async def update(self, sid, data):
+            return True
+
+    s = StrategyService.__new__(StrategyService)
+    s.strategy_repo = _Repo()
+    s.session = _Session()
+    r = asyncio.run(
+        s.update_strategy(
+            "s-1", "u-1", name="新名字",
+            status=StrategyLifecycleStatus.PAUSED,
+        )
+    )
+    assert r["success"] is True, r
+
+
 def test_put_status_rejected_in_dev(as_dev):
     """S5 复审：PUT /strategies/{id} 的 status 旁路 —— dev 一律拒绝改状态。"""
     import asyncio

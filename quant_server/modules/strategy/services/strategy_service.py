@@ -456,8 +456,13 @@ class StrategyService:
 			if status:
 				# F2 补充（S5 复审 2026-12-02）：dev 直接 PUT status 会绕过 start/stop 的
 				# 准入校验、strategy_runs 记录与事件发布，且能把生产 paused 实例翻成
-				# running —— 开发环境一律拒绝改状态，生命周期只走四个专用端点。
-				if _is_dev_env():
+				# running —— 开发环境拒绝**变更**，生命周期只走四个专用端点。
+				# ⚠️ 只拦「真的变了」：前端保存表单时每次都会把当前 status 一起回传
+				#    （`quant_web/src/composables/useStrategyWorkspace.ts:226`），按「传了就拒」
+				#    会把 dev 正常保存名称/代码误判成 409。
+				_current_status = getattr(strategy, "status", None)
+				_current_status = getattr(_current_status, "value", _current_status)
+				if _is_dev_env() and status.value != _current_status:
 					return {
 						"success": False,
 						"error": "开发环境不支持直接修改策略状态，请用启动/停止/暂停/恢复接口",

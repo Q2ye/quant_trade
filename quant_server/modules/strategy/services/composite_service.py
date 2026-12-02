@@ -569,6 +569,9 @@ class CompositeService:
         # 5. 落地运行中策略 allocated_capital + 同步 context
         exec_svc = ExecutionService(self.session)
         capital_changes = []
+        # S5 复审（2026-12-02）：资金写入失败必须中止本轮，否则会出现
+        # 「资本没写、组合状态已改、净值快照已落、事件已发」的半执行。
+        failed_writes: list[dict] = []
         for cfg in running_members:
             sid = cfg["strategy_id"]
             aid = cfg["allocator_id"]
@@ -589,7 +592,22 @@ class CompositeService:
             if abs(target - current) >= write_floor and (
                 write_floor > 0 or abs(target - current) > 0
             ):
-                await exec_svc.update_allocated_capital(sid, target)
+                write_res = await exec_svc.update_allocated_capital(
+                    sid, target, internal=True,
+                )
+                if not write_res.get("success"):
+                    failed_writes.append({
+                        "strategy_id": sid,
+                        "allocator_id": aid,
+                        "target_capital": target,
+                        "error": write_res.get("error", "资金写入失败"),
+                        "error_code": write_res.get("error_code"),
+                    })
+                    logger.error(
+                        "组合 %s 调仓：策略 %s 资金写入失败（%s），本轮将中止",
+                        group_id, sid, write_res.get("error"),
+                    )
+                    continue
                 if self.strategy_manager:
                     self.strategy_manager.update_strategy_capital(sid, target)
                 capital_changes.append({
@@ -598,6 +616,18 @@ class CompositeService:
                 })
 
         # 5. 更新组合状态
+        # S5 复审：任一策略资金没落地 → 不改组状态、不写净值、不发事件，直接如实返回失败。
+        if failed_writes:
+            await self.session.rollback()
+            return {
+                "success": False,
+                "error": "部分策略资金写入失败，已中止组合状态更新",
+                "failed_capital_writes": failed_writes,
+                "regime": regime,
+                "allocation": new_allocation,
+                "account_total": account_total,
+            }
+
         await self.session.execute(text("""
             UPDATE composite_groups
             SET current_regime = :regime, current_allocation = :alloc,

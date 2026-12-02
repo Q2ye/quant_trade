@@ -3,7 +3,7 @@
 import logging
 from typing import Dict
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies.auth import get_current_user
@@ -264,6 +264,13 @@ async def adjust_capital(
 			user_id=current_user.get("id", ""),
 		)
 		if not result.get("success"):
+			# 与四个生命周期端点一致：dev 只读（1013）→ 409，其余参数/归属错误仍 400
+			from modules.strategy.constants import ErrorCode as _Err
+			if result.get("error_code") == _Err.DEV_PROD_READONLY:
+				raise HTTPException(
+					status_code=status.HTTP_409_CONFLICT,
+					detail=result.get("error") or "生产在跑策略在开发环境为只读",
+				)
 			raise HTTPException(status_code=400, detail=result.get("error", "调整失败"))
 		return success_response(data=result)
 	except HTTPException:

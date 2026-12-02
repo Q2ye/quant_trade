@@ -143,6 +143,9 @@ class _FakeSession:
     async def commit(self):
         self.order.append("commit")
 
+    async def rollback(self):
+        self.order.append("rollback")
+
 
 class _RecordingEventEngine:
     """真 `EventEngine.put` 是 `async def put(event) -> bool`（评审 F2）。
@@ -170,12 +173,20 @@ class _RecordingEventEngine:
 
 class _RecordingExecService:
     calls = []
+    fail_ids = set()
 
     def __init__(self, session):
         self.session = session
 
-    async def update_allocated_capital(self, sid, target):
+    async def update_allocated_capital(self, sid, target, user_id="", internal=False):
+        if sid in _RecordingExecService.fail_ids:
+            return {
+                "success": False,
+                "error": "开发环境只读",
+                "error_code": 1013,
+            }
         _RecordingExecService.calls.append((sid, target))
+        return {"success": True, "new_capital": target}
 
 
 _BASE_CFG = {
@@ -197,6 +208,7 @@ def _make_service(monkeypatch, *, event_engine=None, order=None, status_rows=Non
     svc.strategy_manager = None
     svc.event_engine = event_engine
     _RecordingExecService.calls = []
+    _RecordingExecService.fail_ids = set()
     monkeypatch.setattr(ex, "ExecutionService", _RecordingExecService)
 
     group = {
@@ -525,3 +537,22 @@ def test_daily_task_registration_binds_event_engine():
     assert (
         'register_daily_task("composite_rebalance", _task_rebalance' in src
     ), "composite_rebalance 任务必须注册 _task_rebalance"
+
+
+# =============================================================================
+# S5 复审（2026-12-02）：资金写入失败必须中止整组，不得「资本没写、组状态已改」
+# =============================================================================
+
+
+def test_rebalance_aborts_when_capital_write_fails(monkeypatch):
+    engine = _RecordingEventEngine()
+    svc = _make_service(monkeypatch, event_engine=engine)
+    _RecordingExecService.fail_ids = {"s_atk"}
+
+    result = _run(svc._rebalance_one_group("g1"))
+
+    assert result["success"] is False
+    assert result["failed_capital_writes"][0]["strategy_id"] == "s_atk"
+    assert not any("UPDATE composite_groups" in sql for sql, _ in svc.session.calls)
+    assert "commit" not in svc.session.order
+    assert engine.events == []

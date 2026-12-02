@@ -407,6 +407,7 @@ class ExecutionService:
 
     async def update_allocated_capital(
             self, strategy_id: str, new_capital: float, user_id: str = "",
+            internal: bool = False,
     ) -> Dict[str, Any]:
         """运行时调整策略的 allocated_capital。"""
         try:
@@ -422,13 +423,13 @@ class ExecutionService:
                 return {"success": False, "error": "allocated_capital 不能为负数"}
 
             # F2 补充（S5 复审 2026-12-02）：allocated_capital 与 status 同属共享三表，
-            # dev 同样不得改「生产在跑」实例；HTTP 路径还会带 user_id，需校验归属。
-            # 内部调用（组合调仓 ``update_allocated_capital(sid, target)``）不传 user_id，
-            # 由进程自身环境保证，不做归属判断。
+            # dev 同样不得改「生产在跑」实例。
+            # 归属校验用显式 `internal` 标记，不再用「user_id 为空」当哨兵 ——
+            # 哨兵会让未来漏传 user_id 的调用方直接越权（S5 复审二轮发现 3）。
             _guard = _dev_lifecycle_guard(strategy)
             if _guard:
                 return _guard
-            if user_id and getattr(strategy, "user_id", None) != user_id:
+            if not internal and getattr(strategy, "user_id", None) != (user_id or ""):
                 return {
                     "success": False,
                     "error": "无权修改此策略",
